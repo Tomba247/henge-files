@@ -3,7 +3,7 @@ name: Make release
 on:
   push:
     branches: [main]
-    paths: [RELEASES.md, release/Henge.ipa, .github/workflows/make-release.yml]
+    paths: [RELEASES.md, release/Henge.ipa.sha256, .github/workflows/make-release.yml]
   workflow_dispatch: {}
 permissions:
   contents: write
@@ -16,6 +16,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cat $(ls release/Henge.ipa.part* | sort -V) > release/Henge.ipa
+          echo "$(cat release/Henge.ipa.sha256)  release/Henge.ipa" | sha256sum -c
           v=$(python3 -c 'import json;print(json.load(open("henge-project.json"))["info"]["CFBundleVersion"])')
           tag="v$v"
           if gh release view "$tag" >/dev/null 2>&1; then
