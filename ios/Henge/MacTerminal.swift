@@ -298,6 +298,9 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.minimumPressDuration = 0.35
         addGestureRecognizer(hold)
+        // A finger held still is a selection, not a scroll: the scroller waits for the hold to fail (a moving finger
+        // fails it within a few points), else it takes the touch and the hold is cancelled before it can be dragged.
+        scroller.panGestureRecognizer.require(toFail: hold)
         addInteraction(menu)
         pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
         isAccessibilityElement = true
@@ -400,7 +403,8 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
             func before(_ x: Place, _ y: Place) -> Bool { x.row != y.row ? x.row < y.row : x.col < y.col }
             if before(at, a.from) { selection = (from: at, to: a.to) }
             else { selection = (from: a.from, to: before(a.to, next) ? next : a.to) }
-        case .ended:
+        case .ended, .cancelled:
+            guard selection != nil else { break }
             if !isFirstResponder { becomeFirstResponder() }
             menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: g.location(in: self)))
         default: break

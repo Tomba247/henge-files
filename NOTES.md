@@ -60,3 +60,4 @@
 - Session 49: BUG github_save: URLSession caches GET git/ref (GitHub max-age=60) -> stale base -> 422 not a fast forward on quick pushes. Fix: cachePolicy reloadIgnoringLocalCacheData in ProjectTools request(). Pushed henge-files main; release via .github/workflows/make-release.yml + release/Henge.ipa.part0-3.
 - 101.151 built: /henge/bin/<any tool> visible to programs (seen/is_bin_tool in henge-tl-term.c) so Claude Code finds git; github requests reloadIgnoringLocalCacheData. Toolchain/bin/git symlink + devtools.py git logging (backup Henge-backup/devtools.py.orig) are temporary.
 - 101.152 built: ultrareview fixes (reserve scales with region + 2 s wait cap; #! args kept, env -S; argv freed; SIG_IGN passthrough; tool_find per-folder names; selection snaps to row; scrollSmooth removed). Not run yet.
+- 101.153 built: selection fix (scroller pan requires hold to fail; menu on .cancelled too). USER on 101.151: hold selected a word but no drag/menu.
