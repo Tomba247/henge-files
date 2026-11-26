@@ -289,9 +289,17 @@ static int term_spawn(pid_t *pid, const char *path, const posix_spawn_file_actio
    it sees a file that is there, Henge's own. */
 #define SECURITY_PATH "/henge/bin/security"
 #define SHELL_PATH "/henge/bin/bash" /* the toolchain's sh */
+#define BIN_DIR "/henge/bin/"
+/* Any tool Henge has (git, clang, python3, grep...) is there too: a program that checks its PATH before starting one
+   (Bun's which, as Claude Code does for git) would otherwise think it missing and never start it. */
+static int is_bin_tool(const char *path) {
+    if (strncmp(path, BIN_DIR, sizeof BIN_DIR - 1)) return 0;
+    const char *name = path + sizeof BIN_DIR - 1;
+    return name[0] && name[0] != '.' && !strchr(name, '/') && tl_tool_exists(name);
+}
 static const char *seen(const char *path) {
     static char own[PATH_MAX];
-    if (!path || (strcmp(path, SECURITY_PATH) && (strcmp(path, SHELL_PATH) || !tl_tool_exists("sh")))) return path;
+    if (!path || (strcmp(path, SECURITY_PATH) && !is_bin_tool(path))) return path;
     uint32_t n = sizeof own;
     if (!own[0] && _NSGetExecutablePath(own, &n)) own[0] = 0;
     return own[0] ? own : path;

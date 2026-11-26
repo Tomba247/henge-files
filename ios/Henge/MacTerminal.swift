@@ -382,6 +382,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     }
     /// Hold to select a word; drag to select more. Letting go shows what can be done with it.
     @objc private func held(_ g: UILongPressGestureRecognizer) {
+        if g.state == .began { snapToRow() }
         let at = place(g.location(in: self))
         switch g.state {
         case .began:
@@ -473,8 +474,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { stopCoasting(); super.touchesBegan(touches, with: event) }
     /// Down (positive) shows what is further up. A program that has the whole screen scrolls itself. false: no further.
     @discardableResult private func scroll(by y: CGFloat, at p: CGPoint) -> Bool {
-        let (whole, track) = session.read { ($0.fullScreen, $0.mouse && $0.mouseNumbers) }
-        if !whole && !track { return scrollSmooth(by: y) }
         panned += y
         let n = Int(panned / cell.height)
         guard n != 0 else { return true }
@@ -498,16 +497,18 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         setNeedsDisplay()
         return offset != was
     }
-    /// Scrollback by the point: what is shown follows the finger, with the row above coming in part by part.
-    private func scrollSmooth(by y: CGFloat) -> Bool {
+    /// A selection is made on whole rows: the scrollback stopped part way through one goes to the nearer whole row
+    /// first, so what is held, highlighted and copied is the row under the finger.
+    private func snapToRow() {
+        scroller.setContentOffset(scroller.contentOffset, animated: false) // stops a glide
+        guard sub > 0 else { return }
         let most = session.read { $0.scrollback.count }
-        let was = CGFloat(min(offset, most)) * cell.height + sub
-        let now = min(max(0, was + y), CGFloat(most) * cell.height)
-        let rows = Int(now / cell.height)
-        offset = rows
-        sub = rows >= most ? 0 : now - CGFloat(rows) * cell.height
+        let up = sub >= cell.height / 2 && offset < most
+        sub = 0
+        bounce = 0
+        offset = up ? offset + 1 : offset
+        syncScroller()
         setNeedsDisplay()
-        return now != was
     }
     private var wheel = 0
     private var pinchSize: CGFloat = 11

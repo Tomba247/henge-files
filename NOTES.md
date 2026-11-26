@@ -57,3 +57,6 @@
 - Session 48: 101.149 built (smooth scroll + page keys + crash logger); Shared/Henge-101.149.ipa. Not installed.
 - Session 49: USER: 101.149 keyboard input super laggy (crash logger never fired: not it). Wants iOS-native scrolling (fast, snappy, bouncy). Plan 101.150: UIScrollView drives the scrollback.
 - 101.150 built: UIScrollView scroller (insert at 0, off while selecting/full-screen), own pan gated. Backup MacTerminal.swift.149.
+- Session 49: BUG github_save: URLSession caches GET git/ref (GitHub max-age=60) -> stale base -> 422 not a fast forward on quick pushes. Fix: cachePolicy reloadIgnoringLocalCacheData in ProjectTools request(). Pushed henge-files main; release via .github/workflows/make-release.yml + release/Henge.ipa.part0-3.
+- 101.151 built: /henge/bin/<any tool> visible to programs (seen/is_bin_tool in henge-tl-term.c) so Claude Code finds git; github requests reloadIgnoringLocalCacheData. Toolchain/bin/git symlink + devtools.py git logging (backup Henge-backup/devtools.py.orig) are temporary.
+- 101.152 built: ultrareview fixes (reserve scales with region + 2 s wait cap; #! args kept, env -S; argv freed; SIG_IGN passthrough; tool_find per-folder names; selection snaps to row; scrollSmooth removed). Not run yet.

@@ -140,7 +140,9 @@ struct GitHub {
     static func isRepo(_ s: String) -> Bool { s.range(of: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", options: .regularExpression) != nil && !s.contains("..") }
 
     func request(_ path: String, _ method: String = "GET", _ body: [String: Any]? = nil) -> URLRequest {
-        var r = URLRequest(url: URL(string: Self.api + path)!, timeoutInterval: 120)
+        // Never a kept answer: GitHub says to keep one for a minute, and a branch read from it is not where it is now
+        // (two saves within the minute: "Update is not a fast forward").
+        var r = URLRequest(url: URL(string: Self.api + path)!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         r.httpMethod = method
         r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         r.setValue("Henge", forHTTPHeaderField: "User-Agent")
