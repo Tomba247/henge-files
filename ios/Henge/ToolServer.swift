@@ -273,14 +273,18 @@ enum ProjectTools {
                   inputs: [("project", "string", "The project folder's name; not needed when there is only one")]) { a in
                 one.lock(); defer { one.unlock() }
                 guard let p = pick(a, in: folder) else { return (false, missing(folder)) }
+                ProgramRunner.wasAway = ProgramRunner.away
                 return runner.begin(p)
             },
             .init(name: "program_command", about: "Send the running program one command, a JSON object, and get its answer. The project's notes list its commands.",
-                  inputs: [("command", "string", "The JSON object, such as {\"cmd\":\"ping\"}")]) { a in runner.command(a["command"] as? String ?? "") },
+                  inputs: [("command", "string", "The JSON object, such as {\"cmd\":\"ping\"}")]) { a in
+                let r = runner.command(a["command"] as? String ?? "")
+                return (r.0, ProgramRunner.awayNote + r.1)
+            },
             .init(name: "stop_program", about: "Stop the running program. Returns the last lines it wrote.", inputs: []) { _ in
                 one.lock(); defer { one.unlock() }
                 let ok = runner.end()
-                return (ok, (ok ? "Stopped.\n" : "It does not end. Quit Henge and open it again.\n") + runner.tail())
+                return (ok, (ok ? "Stopped.\n" : "It does not end. Quit Henge and open it again.\n") + ProgramRunner.awayNote + runner.tail())
             },
             .init(name: "find_files", about: "List files whose path matches a regular expression.",
                   inputs: [("pattern", "string", "Regular expression"), ("path", "string", "Folder; default the projects folder")]) { a in
@@ -353,6 +357,10 @@ enum ProjectTools {
 final class ProgramRunner {
     /// Henge is in the background, where iOS gives an app no GPU: a program that draws dies there.
     nonisolated(unsafe) static var away = false
+    /// Henge has been in the background since the program started: iOS refuses GPU work there, so what it drew
+    /// or measured since may be wrong, though it carried on.
+    nonisolated(unsafe) static var wasAway = false
+    static var awayNote: String { wasAway ? "(Henge was in the background while it ran: iOS refuses GPU work there, so pictures and timings since then are not to be trusted.)\n" : "" }
     /// One runs: Henge is not kept awake in the background then (KeepAlive), so iOS pauses it with the rest.
     nonisolated(unsafe) static var active = false
     nonisolated(unsafe) private static weak var current: ProgramRunner?
