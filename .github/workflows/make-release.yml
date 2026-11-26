@@ -1,0 +1,26 @@
+name: Make release
+# A push to main that changes RELEASES.md or release/Henge.ipa makes (or refreshes) the release for henge-project.json's version.
+on:
+  push:
+    branches: [main]
+    paths: [RELEASES.md, release/Henge.ipa, .github/workflows/make-release.yml]
+  workflow_dispatch: {}
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(python3 -c 'import json;print(json.load(open("henge-project.json"))["info"]["CFBundleVersion"])')
+          tag="v$v"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Henge $v" --notes-file RELEASES.md
+            gh release upload "$tag" release/Henge.ipa --clobber
+          else
+            gh release create "$tag" release/Henge.ipa --title "Henge $v" --notes-file RELEASES.md --target "$GITHUB_SHA"
+          fi
