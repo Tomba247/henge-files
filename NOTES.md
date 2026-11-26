@@ -1,0 +1,59 @@
+# Notes (2026-11-25). See CLAUDE.md and project_help first.
+"Maintainer" = another Claude session, on a Mac that goes back on 2026-11-25.
+
+- 101.139 was built on the phone by 101.138 (37.7 s, IPA 34817521 bytes; only CFBundleVersion changed). Installed, starts, JIT selftest PASS (seen in Documents/henge.log). Not tested on it: Tomba 2, games, Mac and Linux machines.
+- Changing Henge (only when the user asks): edit here, show the difference, raise CFBundleVersion in henge-project.json "info" (next 101.140), build; the user signs and installs over the old one, never deletes Henge. Suggest keeping the last working IPA (139, and 138) outside Henge.
+- Maintainer: from 138 on a C-only change is linked; still confirm it in the built program, for example with a string you added.
+- Maintainer: after the Henge build 1197 of 1536 MB of the JIT region was in use, not given back until Henge restarts. Tomba 2 loaded: 1226 MB. Restart between building Henge and running Tomba 2 (doing both is untested).
+- `wc -c < file` prints lines and bytes; use `wc -c file`. wc is the sh in kit/app/henge-tools.z, so sh.c here does not change it.
+- Logs: live ones are Documents/henge.log and henge-prev.log. Shared/henge.log is an old copy. MoltenVK errors go there, not into a game's log.
+- Henge in the background during a run: iOS refuses GPU work, the Vulkan device is lost, a game may carry on with garbage pictures. Check henge.log for mvk-error before trusting any recording.
+- The app container's folder changes with each install: use relative paths.
+- henge-project.json.before-139 is the settings file before the version change.
+- Never github_save kit/; no uploads without the user's agreement.
+- Do not run henge132-test/alias.c: code through a second mapping (TL_CODE_ALIAS) very likely does not run on this iPhone; it ended the terminal with a Bus error. Direct memory (HV_EL0_WINDOW) is for Mac guests only.
+- Tomba 2's big zero-filled buffers were moved to mmap: about 840 -> 420 MB of the 1536 MB region.
+- Session 28: user wants to work on Henge, code cache size. Reading henge-ios-jit.c.
+- Session 28: reading tl_tool.h memory tracking for the second-start crash.
+- Session 28: 101.140 change: anonymous tool memory tagged 251; at a run's end only still-tagged ranges are unmapped (tl_tool.h; backup ../Henge-backup). Building.
+- Session 28: 101.140 built (see version/string check). NOT installed.
+- Session 28: 101.140 BUILT with the tag check (strings checked). NOT installed or run.
+- Session 29: 101.141: maps remember their VM object; end of run frees only unchanged ones and LOGS every freed range >= 256 KB (match against the next crash address). Building.
+- Session 29: 101.141 build result above.
+- Session 30: 101.141: second start crashed at 0x7077352FC0, NOT in any freed range >=256 KB (all 18 'let go', none 'no longer'). End-of-run freeing ruled out (big blocks).
+- Session 33: SECOND-START CRASH ISOLATED: with Tomba2's own Metal layer (no MoltenVK) three starts in one launch work; with MoltenVK the second start always ended the terminal (fault reported by Bun's handler, any thread; addresses near the dead run's malloc memory). MoltenVK leaves system-held references (notifications, dispatch, Metal callbacks) into the program's zone/images that Henge frees. 101.140/141's map checks did not cause or fix it. Henge-side fix idea: keep the zone and images of a program that loaded MoltenVK (or any ObjC/Metal user) instead of freeing them at replacement.
+- Session 34: USER: Henge is the priority. Plan 101.142: (1) keep the zone of a program that loaded a framework (MoltenVK) instead of destroying it; (2) background warning for run_program/program_command; (3) Toolkit/bin on the terminal's PATH.
+- Session 34: 101.142 written (keep framework users' heap; wasAway note; Toolkit/bin in terminal folders). Building.
+- Session 35: USER: forget Vulkan, focus on memory. Framework-keep change REMOVED from 101.142 (only away note + Toolkit path remain).
+- Session 35: 101.142 adds REGION REUSE: idle tool copies (not sh/python3, not slots) are let go when a load does not fit; their room is given back after a once-only guarded probe that it runs code again. Building (C part; Swift may need a fresh Henge).
+- Session 35: 101.142 C part COMPILES; the Swift step needs a fresh Henge (region full in this launch, the very problem). Next: restart Henge, build Henge-source FIRST, check strings 'room given back runs code', 'Toolkit/bin', 'Henge was in the background while it ran'.
+- Session 36: 101.142 build result above.
+- Session 37: 101.142 test begins.
+- Session 37: 101.142: Toolkit by name WORKS for Mach-O (imgsheet); scripts fail ('is not a 64-bit Mach-O file'): next build should run #! scripts with their interpreter. Region test next.
+- Session 37: 101.142 RESULT: iOS refuses r-x on pages once made rw ('vm_protect r-x refused'); reuse impossible, eviction freed nothing. 101.143 written: reuse REMOVED, reserve of 512 MB before extra tool copies, #! scripts run by name. Needs a fresh Henge to build (Swift).
+- Session 37: 101.143 source ready (strtok_r). Build needs a fresh Henge.
+- Session 38: 101.143 build result above.
+- Session 39: 101.143 test begins.
+- Session 39: 101.143: Toolkit scripts by name WORK (rawdiff). Reserve worked for libtool, NOT clang (4 copies); Swift's lib_CompilerSwiftSyntax.dylib did not fit (~190 MB free).
+- Session 39: 101.144: copies counted/reused by file (dev+ino), not path (clang came by two names, so the reserve missed it). Needs fresh Henge to build.
+- 101.144 also logs each loaded tool's full path.
+- Session 40: 101.144 build result above.
+- Session 41: 101.144 test begins.
+- Session 41: 101.144 WORKED (Henge built after the game; 3 clang copies, then reserve held; 1501/1520 MB). Two-names theory WRONG (same path). 101.145: copies being loaded count against the reserve (g_tool_loading).
+- Session 41: 101.145 BUILT in the same session (on 101.144), not installed.
+- Session 42: 101.145 test begins.
+- Session 43: blank lines removed; 101.146 nested fix applied (backup tl_tool.h.145). Building.
+- Session 43: 101.146 built (see version).
+- Session 44: 101.146 test begins.
+- (blank lines added for the test: remove after)
+- Session 45: 101.146 HUNG too (nested check never matches: tools start from a fresh thread). Source REVERTED to 101.144's tl_tool.h, version 101.147; test blank lines removed. Building for the user.
+- Session 45: 101.147 (= 101.144 behaviour) built; copies in Shared/Henge-101.147.ipa and Henge-backup/.
+- Session 46: 101.147 INSTALLED (JIT ok, Toolkit by name ok). STATE: = 101.141 + background note + Toolkit/bin path + #! scripts + 512 MB reserve before extra tool copies (copies counted by file). DO NOT count copies still loading or make same-tool requests wait: a tool's copy asks from a fresh thread, so clang->clang (and sh->sh) deadlocked builds (101.145/146). Memory of the code region is never reusable (iOS refuses r-x after rw).
+- Session 47: 101.148: crash_log wraps the terminal program's sigaction (SEGV/BUS/ILL/FPE): logs the faulting thread's stack, then calls its handler. Building.
+- Session 47: 101.148 built; Shared/Henge-101.148.ipa. Not installed.
+- Session 48: 101.148 installed; Claude starts fine.
+- Session 48: USER asks: smoother touch scrolling up in the terminal; a way to scroll up from the keyboard.
+- Session 48: 101.149: terminal scrollback scrolls by the point (sub), pg↑/pg↓ keys, Page Up/Down and shift+arrows on hardware keyboards. Building.
+- Session 48: 101.149 built (smooth scroll + page keys + crash logger); Shared/Henge-101.149.ipa. Not installed.
+- Session 49: USER: 101.149 keyboard input super laggy (crash logger never fired: not it). Wants iOS-native scrolling (fast, snappy, bouncy). Plan 101.150: UIScrollView drives the scrollback.
+- 101.150 built: UIScrollView scroller (insert at 0, off while selecting/full-screen), own pan gated. Backup MacTerminal.swift.149.
