@@ -916,7 +916,6 @@ static void chromium_fixups(TlImage *im) {
 
 static void *cf_override(const char *sym);
 static void *rt_set_terminate(void (*fn)(void));
-static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *old);
 
 static uint64_t host_symbol(void *handle, const char *install_name, const char *sym, int *found) {
     *found = 0;
@@ -925,7 +924,6 @@ static uint64_t host_symbol(void *handle, const char *install_name, const char *
         if (s) { *found = 1; return (uint64_t)s; }
     }
     if (!strcmp(sym, "__ZSt13set_terminatePFvvE")) { *found = 1; return (uint64_t)rt_set_terminate; } /* see tool_terminate */
-    if (!strcmp(sym, "_sigaction")) { *found = 1; return (uint64_t)rt_sigaction; } /* see crash_log */
     if (install_name && strstr(install_name, "/CoreFoundation.framework/")) {
         void *s = cf_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
@@ -1760,74 +1758,6 @@ TlImage *tl_image_containing(const void *addr) {
         if (a >= (uintptr_t)im->base && a < (uintptr_t)im->base + im->vmsize) return im;
     }
     return NULL;
-}
-
-/* ---- crashes of the terminal's program --------------------------------------------------------------------
-   A program here (Claude Code's Bun) installs its own handler for a crash and says only that it crashed, without
-   where, so a crash in any thread (a tool's, the system's) looked like the program's own. Its handlers for these
-   signals are kept here and called after this one has written the faulting thread's stack to stderr (Henge's log):
-   each frame as image+offset. SIGTRAP stays as it is (the JIT's own guard). */
-#include <sys/ucontext.h>
-static struct sigaction g_app_sig[NSIG];
-static int g_app_has[NSIG];
-static int crash_watched(int sig) { return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE; }
-static void crash_put(const char *s) { (void)!write(2, s, strlen(s)); }
-static void crash_frame(int i, uintptr_t pc) {
-    char line[400];
-    const char *name = "?";
-    uintptr_t base = 0;
-    TlImage *im = tl_image_containing((void *)pc);
-    Dl_info d;
-    if (im) name = im->path, base = (uintptr_t)im->base;
-    else if (dladdr((void *)pc, &d) && d.dli_fname) name = d.dli_fname, base = (uintptr_t)d.dli_fbase;
-    const char *b = strrchr(name, '/');
-    snprintf(line, sizeof line, "  #%d %s+%#lx\n", i, b ? b + 1 : name, (unsigned long)(pc - base));
-    crash_put(line);
-}
-static void crash_log(int sig, siginfo_t *si, void *ctx) {
-    static volatile int busy;
-    if (!busy) {
-        busy = 1;
-        char line[200], thread[64] = "";
-        pthread_getname_np(pthread_self(), thread, sizeof thread);
-        snprintf(line, sizeof line, "henge: crash: signal %d at %p in thread '%s'%s:\n", sig, si ? si->si_addr : NULL, thread,
-                 pthread_main_np() ? " (the main thread)" : "");
-        crash_put(line);
-        ucontext_t *uc = ctx;
-        if (uc && uc->uc_mcontext) {
-            uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc, lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
-            uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
-            crash_frame(0, pc);
-            crash_frame(1, lr & 0x0000FFFFFFFFFFFFull);
-            for (int i = 2; i < 40 && fp && !(fp & 7); i++) {
-                vm_size_t got = 0; uintptr_t pair[2];
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof pair, (vm_address_t)pair, &got) || got != sizeof pair) break;
-                if (!pair[1]) break;
-                crash_frame(i, pair[1] & 0x0000FFFFFFFFFFFFull);
-                if (pair[0] <= fp) break;
-                fp = pair[0];
-            }
-        }
-        busy = 0;
-    }
-    struct sigaction *a = &g_app_sig[sig];
-    if ((a->sa_flags & SA_SIGINFO) && a->sa_sigaction) { a->sa_sigaction(sig, si, ctx); return; }
-    if (a->sa_handler && a->sa_handler != SIG_DFL && a->sa_handler != SIG_IGN) { a->sa_handler(sig); return; }
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
-    if (sig <= 0 || sig >= NSIG || !crash_watched(sig)) return sigaction(sig, act, old);
-    if (old) {
-        if (g_app_has[sig]) *old = g_app_sig[sig];
-        else if (sigaction(sig, NULL, old)) return -1;
-    }
-    if (!act) return 0;
-    g_app_sig[sig] = *act, g_app_has[sig] = 1;
-    struct sigaction mine = *act;
-    mine.sa_flags |= SA_SIGINFO;
-    mine.sa_sigaction = crash_log;
-    return sigaction(sig, &mine, NULL);
 }
 
 /* The namespace ("process") of the code at addr: 0 for the program and for anything not loaded here. */

@@ -1007,31 +1007,6 @@ static int tool_spawn_for(TlToolRun *r, pid_t *pid, const char *path, void *cons
         tl_log("a tool asked for %s, which is not among the tools here", path);
         return ENOENT;
     }
-    /* A script (a Toolkit command written in Python or sh): its #! line names the program that runs it. */
-    {
-        char line[256] = "";
-        int sfd = open(found, O_RDONLY | O_CLOEXEC);
-        ssize_t k = sfd >= 0 ? read(sfd, line, sizeof line - 1) : 0;
-        if (sfd >= 0) close(sfd);
-        if (k > 2 && line[0] == '#' && line[1] == '!') {
-            line[k] = 0;
-            line[strcspn(line, "\r\n")] = 0;
-            char *w[4] = {0};
-            int nw = 0;
-            char *save = NULL;
-            for (char *t = strtok_r(line + 2, " \t", &save); t && nw < 4; t = strtok_r(NULL, " \t", &save)) w[nw++] = t;
-            const char *prog = nw && !strcmp(strrchr(w[0], '/') ? strrchr(w[0], '/') + 1 : w[0], "env") && nw > 1 ? w[1] : nw ? w[0] : NULL;
-            char by[PATH_MAX];
-            if (prog && tool_find(strrchr(prog, '/') ? strrchr(prog, '/') + 1 : prog, NULL, by, sizeof by)) {
-                const char **v = calloc((size_t)c->argc + 2, sizeof *v);
-                v[0] = strrchr(prog, '/') ? strrchr(prog, '/') + 1 : prog, v[1] = found;
-                for (int i = 1; i < c->argc; i++) v[i + 1] = c->argv[i];
-                c->argv = copy_strings((char *const *)v, &c->argc);
-                free(v);
-                snprintf(found, sizeof found, "%s", by);
-            }
-        }
-    }
     for (int fd = 3; fd < 1024 && c->nheld < 32; fd++) {
         if (r->fds[fd] != 2 || fcntl(fd, F_GETFD) & FD_CLOEXEC) continue;
         int closed = 0;
@@ -1674,9 +1649,7 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
         TlToolCopy *old = NULL, *other = NULL;
         for (TlToolCopy *c = g_tool_copies; c; c = c->next) {
             if (c->slot && c->path[0] && !c->busy && c->im && g_is_tool[c->im->ns] == 1 && strcmp(c->path, path)) built++, other = c;
-            /* The same file by another name (the toolchain's own folder, or /henge/toolchain) is the same tool. */
-            const int same = !strcmp(c->path, path) || (c->im && c->ino == st.st_ino && c->dev == st.st_dev);
-            if (!same || (c->im && g_is_tool[c->im->ns] == 2)) continue;
+            if (strcmp(c->path, path) || (c->im && g_is_tool[c->im->ns] == 2)) continue;
             have++;
             if (c->busy) continue;
             if (tool_same_file(c, &st)) {
@@ -1693,16 +1666,7 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
             c->path = strdup(path);
             old = c;
         }
-        /* Another copy of a tool that already has one only while enough of the region stays free for the largest
-           tool (the Swift compiler): the region is never given back, and four idle copies of clang (480 MB) once
-           left no room for it. Without the room this waits for a copy to come free. */
-        const size_t reserve = (size_t)512 << 20;
-        const int room = have == 0 || g_host->size - g_host->used >= (size_t)st.st_size + reserve;
-        if (!c && have < most && !room && have > 0) {
-            static time_t said;
-            if (time(NULL) - said > 60) { said = time(NULL); tl_log("one copy of %s at a time: %zu MB of the region free", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (g_host->size - g_host->used) >> 20); }
-        }
-        if (!c && have < most && room) {
+        if (!c && have < most) {
             c = calloc(1, sizeof *c);
             c->path = strdup(path);
             c->busy = 2;
@@ -1720,7 +1684,7 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
             if (im) {
                 c->im = im, c->dev = st.st_dev, c->ino = st.st_ino, c->mtime = st.st_mtime, c->size = st.st_size;
                 pthread_mutex_unlock(&g_tool_lock);
-                tl_log("tool %s loaded, %zu MB of the region in use (%s)", base ? base + 1 : path, g_host->used >> 20, path);
+                tl_log("tool %s loaded, %zu MB of the region in use", base ? base + 1 : path, g_host->used >> 20);
                 return c;
             }
             c->path[0] = 0; /* not usable */

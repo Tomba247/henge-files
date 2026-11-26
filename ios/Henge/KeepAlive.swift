@@ -75,7 +75,6 @@ enum KeepAlive {
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 ProgramRunner.away = true
-                ProgramRunner.wasAway = true
                 henge_tl_tool_away(1)
                 TerminalSession.shared.left = ProcessInfo.processInfo.systemUptime
                 update()

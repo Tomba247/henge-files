@@ -190,9 +190,7 @@ final class TerminalSession: ObservableObject {
             var e: [UnsafePointer<CChar>?] = env.map { UnsafePointer(strdup($0)) } + [nil]
             let tools = Self.projects.appendingPathComponent("Toolchain")
             if let pack = Bundle.main.url(forResource: "henge-tools", withExtension: "z"), let did = ProjectMaker.install(pack, in: tools) { HengeLog.log("macapps", "terminal: \(did)") }
-            // The Toolkit's commands (Projects/Toolkit/bin) for the terminal too, after the toolchain's own names.
-            let kit = Self.projects.appendingPathComponent("Toolkit/bin")
-            var folders: [UnsafePointer<CChar>?] = [UnsafePointer(strdup(tools.appendingPathComponent("bin").path)), UnsafePointer(strdup(kit.path)), nil]
+            var folders: [UnsafePointer<CChar>?] = [UnsafePointer(strdup(tools.appendingPathComponent("bin").path)), nil]
             var toolEnv: [UnsafePointer<CChar>?] = ProjectMaker.environment(tools: tools, home: Self.home.path).map { UnsafePointer(strdup($0)) } + [nil]
             henge_tl_tool_setup(&folders, 3, &toolEnv)
             let rc = henge_tl_term_start(path, &a, &e, dir, Int32(cols), Int32(rows), { bytes, n in
@@ -218,41 +216,17 @@ final class TerminalSession: ObservableObject {
 }
 
 /// Scrolls also when the finger starts on a key.
-/// Lets the terminal's own pan begin only when asked (a program scrolls itself); the scroller does the rest.
-private final class PanGate: NSObject, UIGestureRecognizerDelegate {
-    let allow: () -> Bool
-    init(_ allow: @escaping () -> Bool) { self.allow = allow }
-    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { allow() }
-}
 private final class KeyScroll: UIScrollView {
     override func touchesShouldCancel(in view: UIView) -> Bool { true }
 }
 
 /// Draws the screen and takes the keyboard.
-final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInteractionDelegate, UIScrollViewDelegate {
+final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInteractionDelegate {
     private let session = TerminalSession.shared
     private var font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private var boldFont = UIFont.monospacedSystemFont(ofSize: 12, weight: .bold)
     private var cell = CGSize(width: 7, height: 15)
-    private var offset = 0 { didSet { if offset == 0 { sub = 0 }; if (offset > 0) != (oldValue > 0) { toBottom.isHidden = offset == 0 }; if !following { syncScroller() } } } // rows scrolled back
-    /// iOS's own scrolling for the scrollback: an empty scroll view over the screen whose position is the scrollback
-    /// position, so tracking, flicks, slowing down, the bounce at the ends and the indicator are the system's.
-    private lazy var scroller: UIScrollView = {
-        let v = UIScrollView(frame: bounds)
-        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        v.backgroundColor = .clear
-        v.alwaysBounceVertical = true
-        v.showsHorizontalScrollIndicator = false
-        v.indicatorStyle = .white
-        v.delegate = self
-        v.scrollsToTop = false
-        return v
-    }()
-    private var following = false   /* the scroller moved: offset follows it, not the other way */
-    private var bounce = CGFloat(0)  /* how far past an end the scroller is pulled: drawn moved by that much */
-    private var scrollerRows = -1
-    /// Of the row above the first one shown, how many points show: scrolling follows the finger, not whole rows.
-    private var sub = CGFloat(0)
+    private var offset = 0 { didSet { if (offset > 0) != (oldValue > 0) { toBottom.isHidden = offset == 0 } } } // rows scrolled back
     private var panned = CGFloat(0) // of a swipe, what is not yet a row
     private var seenRows = 0
     private var coasting: CADisplayLink?
@@ -263,10 +237,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         c.baseBackgroundColor = TerminalLook.accent
         c.baseForegroundColor = .black
         c.cornerStyle = .capsule
-        let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in
-            guard let self else { return }
-            self.stopCoasting(); self.scroller.setContentOffset(CGPoint(x: 0, y: max(0, self.scroller.contentSize.height - self.scroller.bounds.height)), animated: true)
-        })
+        let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.stopCoasting(); self?.offset = 0; self?.setNeedsDisplay() })
         b.accessibilityLabel = "Scroll to the bottom"
         b.isHidden = true
         addSubview(b)
@@ -290,10 +261,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         session.view = self
         setFont(size: CGFloat(UserDefaults.standard.object(forKey: "terminal.fontSize") as? Double ?? 11))
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
-        insertSubview(scroller, at: 0)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
-        pan.delegate = panGate
-        addGestureRecognizer(pan)
+        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(panned(_:))))
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.minimumPressDuration = 0.35
@@ -317,43 +285,9 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         session.resize(cols: Int((bounds.width - 8) / cell.width), rows: Int(bounds.height / cell.height))
         setNeedsDisplay()
     }
-    /// The own pan only where the scroller does not scroll: a program with the whole screen, or one taking the mouse.
-    private lazy var panGate = PanGate { [weak self] in self?.programScrolls ?? false }
-    private var programScrolls: Bool { session.read { $0.fullScreen || ($0.mouse && $0.mouseNumbers) } }
-    /// The scroller's size and position from the scrollback and offset (the bottom is the newest).
-    private func syncScroller() {
-        guard scroller.superview != nil, bounds.height > 40, !following else { return }
-        let (most, program) = session.read { ($0.scrollback.count, $0.fullScreen || ($0.mouse && $0.mouseNumbers)) }
-        scroller.isScrollEnabled = !program && selection == nil
-        let h = cell.height
-        let content = CGSize(width: bounds.width, height: bounds.height + CGFloat(most) * h)
-        if scroller.contentSize != content { scroller.contentSize = content }
-        if scroller.isDragging || scroller.isDecelerating { return }
-        let y = CGFloat(most - min(offset, most)) * h - sub
-        if abs(scroller.contentOffset.y - y) > 0.5 {
-            following = true
-            scroller.contentOffset = CGPoint(x: 0, y: max(0, y))
-            following = false
-        }
-    }
-    func scrollViewDidScroll(_ v: UIScrollView) {
-        guard !following else { return }
-        let most = session.read { $0.scrollback.count }
-        let h = cell.height, top = CGFloat(most) * h
-        // From the top of the content: the newest rows are at the bottom.
-        let back = top - v.contentOffset.y          // points scrolled back from the newest
-        let kept = min(max(0, back), top)
-        bounce = back - kept
-        following = true
-        offset = Int(kept / h)
-        sub = offset >= most ? 0 : kept - CGFloat(offset) * h
-        following = false
-        setNeedsDisplay()
-    }
     override func layoutSubviews() {
         super.layoutSubviews()
         fit()
-        syncScroller()
         toBottom.frame = CGRect(x: bounds.width - 60, y: bounds.height - 60, width: 46, height: 46)
     }
     override func willMove(toWindow w: UIWindow?) { super.willMove(toWindow: w); if w == nil { stopCoasting() } }
@@ -363,7 +297,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         let (rows, most) = session.read { ($0.pushed, $0.fullScreen ? 0 : $0.scrollback.count) }
         if offset > 0 { offset = min(offset + max(0, rows - seenRows), most) }
         seenRows = rows
-        syncScroller()
         setNeedsDisplay()
     }
 
@@ -371,7 +304,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
 
     private lazy var menu = UIEditMenuInteraction(delegate: self)
     private typealias Place = (row: Int, col: Int)
-    private var selection: (from: Place, to: Place)? { didSet { if (selection == nil) != (oldValue == nil) { syncScroller() } } }
+    private var selection: (from: Place, to: Place)?
     private var anchor: (from: Place, to: Place)?
     private var heldAt: Place = (0, 0)
     private func firstRow(_ s: TerminalScreen) -> Int { s.scrollback.count - min(offset, s.scrollback.count) }
@@ -473,8 +406,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { stopCoasting(); super.touchesBegan(touches, with: event) }
     /// Down (positive) shows what is further up. A program that has the whole screen scrolls itself. false: no further.
     @discardableResult private func scroll(by y: CGFloat, at p: CGPoint) -> Bool {
-        let (whole, track) = session.read { ($0.fullScreen, $0.mouse && $0.mouseNumbers) }
-        if !whole && !track { return scrollSmooth(by: y) }
         panned += y
         let n = Int(panned / cell.height)
         guard n != 0 else { return true }
@@ -498,17 +429,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         setNeedsDisplay()
         return offset != was
     }
-    /// Scrollback by the point: what is shown follows the finger, with the row above coming in part by part.
-    private func scrollSmooth(by y: CGFloat) -> Bool {
-        let most = session.read { $0.scrollback.count }
-        let was = CGFloat(min(offset, most)) * cell.height + sub
-        let now = min(max(0, was + y), CGFloat(most) * cell.height)
-        let rows = Int(now / cell.height)
-        offset = rows
-        sub = rows >= most ? 0 : now - CGFloat(rows) * cell.height
-        setNeedsDisplay()
-        return now != was
-    }
     private var wheel = 0
     private var pinchSize: CGFloat = 11
     @objc private func pinched(_ g: UIPinchGestureRecognizer) {
@@ -522,18 +442,13 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let back = offset, part = sub
-        let (rows, cx, cy, showCursor, partial) = session.read { s -> ([TerminalScreen.Row], Int, Int, Bool, Bool) in
-            // With part of a row showing above, one more row is drawn, the whole picture moved up by the rest of it.
-            let more = part > 0 && back < s.scrollback.count ? 1 : 0
-            let k = min(back + more, s.scrollback.count)
-            if k == 0 { return (s.lines, s.cx, s.cy, s.cursorVisible, false) }
-            let n = s.rows + more
-            let all = s.scrollback.suffix(k).prefix(n) + s.lines.prefix(max(0, n - k))
-            return (Array(all), 0, 0, false, more == 1)
+        let back = offset
+        let (rows, cx, cy, showCursor) = session.read { s -> ([TerminalScreen.Row], Int, Int, Bool) in
+            let k = min(back, s.scrollback.count)
+            if k == 0 { return (s.lines, s.cx, s.cy, s.cursorVisible) }
+            let all = s.scrollback.suffix(k).prefix(s.rows) + s.lines.prefix(max(0, s.rows - k))
+            return (Array(all), 0, 0, false)
         }
-        if partial { ctx.translateBy(x: 0, y: part - cell.height) }
-        if bounce != 0 { ctx.translateBy(x: 0, y: bounce) }
         let chosen = selection, firstShown = session.read { firstRow($0) }
         let base = UIColor(white: 0.96, alpha: 1), page = backgroundColor ?? .black
         func color(_ c: UInt32) -> UIColor? {
@@ -600,15 +515,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     func deleteBackward() { offset = 0; session.send("\u{7f}") }
 
     private func arrow(_ c: String) { offset = 0; session.send(session.read { $0.appCursor } ? "\u{1b}O\(c)" : "\u{1b}[\(c)") }
-    /// A screen up (up true) or down: the scrollback here; a program that has the whole screen gets Page Up/Down.
-    private func page(up: Bool) {
-        stopCoasting()
-        let (whole, rows) = session.read { ($0.fullScreen, $0.rows) }
-        if whole { session.send(up ? "\u{1b}[5~" : "\u{1b}[6~"); return }
-        let step = CGFloat(max(1, rows - 2)) * cell.height
-        let y = min(max(0, scroller.contentOffset.y + (up ? -step : step)), max(0, scroller.contentSize.height - scroller.bounds.height))
-        scroller.setContentOffset(CGPoint(x: 0, y: y), animated: true)
-    }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var rest = Set<UIPress>()
@@ -617,10 +523,6 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
             switch k.keyCode {
             case .keyboardEscape: session.send("\u{1b}")
             case .keyboardTab: session.send(k.modifierFlags.contains(.shift) ? "\u{1b}[Z" : "\t")
-            case .keyboardPageUp: page(up: true)
-            case .keyboardPageDown: page(up: false)
-            case .keyboardUpArrow where k.modifierFlags.contains(.shift): page(up: true)
-            case .keyboardDownArrow where k.modifierFlags.contains(.shift): page(up: false)
             case .keyboardUpArrow: arrow("A")
             case .keyboardDownArrow: arrow("B")
             case .keyboardRightArrow: arrow("C")
@@ -668,8 +570,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         for k in [pasteKey, key("esc") { [weak self] in self?.session.send("\u{1b}") }, key("tab") { [weak self] in self?.session.send("\t") },
                   key("⇧tab") { [weak self] in self?.session.send("\u{1b}[Z") }, c,
                   key("↑") { [weak self] in self?.arrow("A") }, key("↓") { [weak self] in self?.arrow("B") },
-                  key("←") { [weak self] in self?.arrow("D") }, key("→") { [weak self] in self?.arrow("C") },
-                  key("pg↑") { [weak self] in self?.page(up: true) }, key("pg↓") { [weak self] in self?.page(up: false) }] {
+                  key("←") { [weak self] in self?.arrow("D") }, key("→") { [weak self] in self?.arrow("C") }] {
             row.addArrangedSubview(k)
             let w = k === pasteKey ? 68 : ceil(k.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
             k.widthAnchor.constraint(equalToConstant: max(w, 38)).isActive = true
