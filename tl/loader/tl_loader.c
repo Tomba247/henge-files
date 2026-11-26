@@ -1824,6 +1824,8 @@ static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *
     }
     if (!act) return 0;
     g_app_sig[sig] = *act, g_app_has[sig] = 1;
+    /* Ignored is ignored: the kernel drops such a signal, as before (crash_log would end the program on it). */
+    if (!(act->sa_flags & SA_SIGINFO) && act->sa_handler == SIG_IGN) return sigaction(sig, act, NULL);
     struct sigaction mine = *act;
     mine.sa_flags |= SA_SIGINFO;
     mine.sa_sigaction = crash_log;
