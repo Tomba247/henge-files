@@ -259,6 +259,9 @@ typedef struct HvPerCpu {
     HvTlbStash stash[HV_STASHES];
     struct HvWindow *win;    /* HV_EL0_WINDOW (window.c): kept when the CPU is reset */
     uint64_t stash_clock;
+    /* Regions with TLB entries filled from a block (or Contiguous) descriptor, hashed: 2 MB ones by VA[32:21], 1 GB
+       ones by VA[35:30]. A TLBI by VA drops such an entry's whole block on hardware (hv_tlb_block_span). */
+    uint64_t blk2m[64], blk1g;
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -480,7 +483,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_FLUSHALL, HV_K_FIXEDADDR, HV_K_SMCFINE, HV_K_REVIVE, HV_K_HASHBITS, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_SHAREDKEEP, HV_K_EL0WINDOW, HV_K_FLUSHALL, HV_K_FIXEDADDR, HV_K_SMCFINE, HV_K_REVIVE, HV_K_HASHBITS, HV_K_TLBIBLOCK, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 
 /* -DHV_DBG_RING (tests only): the last events around a page's code, for a test to print when a result is wrong. */

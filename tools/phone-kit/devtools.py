@@ -5201,7 +5201,8 @@ def tar(name, args):
             rest += [(cur, x) for x in args[i + 1:]]
             break
         elif a.startswith('--'):
-            r = opts([a] + args[i + 1:i + 2], '', LONGTAR)
+            # --name=value carries its value; the next argument is not looked at (it may be -xJf)
+            r = opts([a] if '=' in a else [a] + args[i + 1:i + 2], '', LONGTAR)
             o += r[0]
             if r[0] and r[0][0][1] is not None and '=' not in a:
                 i += 1

@@ -127,6 +127,10 @@ void tl_tool_print(const char *bytes, size_t len); /* to the output of the tool 
 /* The executor tools use for Swift's main actor (an UnownedSerialExecutor's two words), and what its enqueue calls. */
 void tl_tool_main_executor(void *identity, void *witness);
 void tl_tool_main_job(void *job);
+int tl_tool_on_main(void); /* this thread runs a tool's main actor */
+void tl_tool_off_main(void); /* says once that @MainActor code ran elsewhere */
+long tl_tool_stream_read(char *p, size_t n); /* from the calling tool's input */
+int tl_tool_std(int n, const void *caller); /* the descriptor 0-2 of the tool caller is in; -1 its output callback, -2 no tool */
 int tl_tool_exists(const char *name);
 void *tl_tool_file_action(const char *symbol);
 int tl_tool_kill(pid_t pid);

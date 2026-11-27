@@ -23,7 +23,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_TLB_FLUSH_ALL", "HV_FIXED_ADDR", "HV_SMC_FINE", "HV_REVIVE", "HV_HASH_BITS"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_SHARED_KEEP", "HV_EL0_WINDOW", "HV_TLB_FLUSH_ALL", "HV_FIXED_ADDR", "HV_SMC_FINE", "HV_REVIVE", "HV_HASH_BITS", "HV_TLBI_BLOCK"};
 uint32_t hv_hash_mask = (1u << HV_HASH_BITS_MIN) - 1;
 
 static void knobs_init(void) {
@@ -110,6 +110,11 @@ static int init_rest(HvMachine *m) {
        issue #75 measured the logged clear slower over a cold boot on a Mac; off until a device A/B says the same). */
     if (getenv("HV_TLB_FLUSH_ALL")) hv_knob[HV_K_FLUSHALL] = atoi(getenv("HV_TLB_FLUSH_ALL"));
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
+    /* HV_TLBI_BLOCK=1 (from Triptych, off unless asked): a TLBI by VA of a page that came from a 2 MB/1 GB block or a
+       Contiguous run drops the whole block, as hardware does. It fixed heap corruption in Windows, which splits a
+       2 MB mapping with one TLBI. For macOS: xnu's kernel uses block mappings too, so stale pages after a split are
+       possible there, but none has been seen; on, it costs a mark per block fill and more dropped pages per TLBI. */
+    if (getenv("HV_TLBI_BLOCK")) hv_knob[HV_K_TLBIBLOCK] = atoi(getenv("HV_TLBI_BLOCK"));
     /* A write to a page with translated code only drops the page's blocks when it lands on instructions one was
        made from (hv_code_written); the number is how many other writes a page takes before it is dropped anyway,
        to be written freely again. HV_SMC_FINE=0: any write drops them, as before. */

@@ -8,6 +8,10 @@
 /* Copies what a .dmg holds at its top level into dir: every .app folder, and every lone Mach-O program. Returns how
    many it copied (0 if the image holds neither), or -1 with a reason in err. */
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen);
+/* The same for a .zip (its .app folders at any depth, and lone programs at its top) and a flat .pkg installer (the
+   .app folders and the programs in bin folders its payloads install). Same results. */
+int henge_tl_import_zip(const char *zip, const char *dir, char *err, size_t errlen);
+int henge_tl_import_pkg(const char *pkg, const char *dir, char *err, size_t errlen);
 
 /* What an app or program is. kind: what its code needs, worst first (an app linking AppKit is HENGE_TL_APPKIT even
    if it also links Foundation). 0, or -1 with a reason in err. */
@@ -54,6 +58,10 @@ int henge_tl_tool_run(const char *path, int argc, const char *const *argv, const
 /* Where tools are found by name (ended by NULL), and how many compilers may run at once. After henge_tl_term_start. */
 void tl_tool_main_executor(void *identity, void *witness);
 void tl_tool_main_job(void *job);
+int tl_tool_on_main(void); /* this thread runs a tool's main actor */
+void tl_tool_off_main(void); /* says once that @MainActor code ran elsewhere */
+long tl_tool_stream_read(char *p, size_t n); /* from the calling tool's input */
+int tl_tool_std(int n, const void *caller); /* the descriptor 0-2 of the tool caller is in; -1 its output callback, -2 no tool */
 void tl_tool_print(const char *bytes, size_t len); /* tl_loader.h */
 void henge_tl_tool_setup(const char *const *folders, int copies, const char *const *env);
 /* Runs the program at path from its function entry until it ends (a game without its window); a later call loads a

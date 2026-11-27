@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -129,6 +131,34 @@ static int security_tool(pid_t *pid, const char *path, char *const argv[]) {
 void henge_tool_print(void); /* Swift's, with the arguments of its print (ProjectTools.swift) */
 void henge_tool_debug_print(void);
 void henge_tool_swift(void);
+void henge_tool_read_line(void); /* Swift's readLine (ProjectTools.swift) */
+/* FileHandle.standardInput/Output/Error on a tool's thread: that tool's own 0, 1 and 2 (its pipes), not the app's,
+   which go to henge.log. Its output callback has no descriptor: those keep the app's; input then reads nothing.
+   HENGE_TOOL_STDIO=0 leaves them all as they were. */
+static IMP fh_orig[3];
+static id fh_std(id self, SEL sel, int n, const void *caller) {
+    int fd = tl_tool_std(n, caller);
+    if (fd == -1 && n == 0) return ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("fileHandleWithNullDevice"));
+    if (fd < 0) return ((id (*)(id, SEL))fh_orig[n])(self, sel);
+    id h = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("alloc"));
+    h = ((id (*)(id, SEL, int, BOOL))objc_msgSend)(h, sel_registerName("initWithFileDescriptor:closeOnDealloc:"), fd, NO);
+    return ((id (*)(id, SEL))objc_msgSend)(h, sel_registerName("autorelease"));
+}
+/* The caller is the tool's code (objc_msgSend jumps here), so a dispatch queue's thread finds its tool too. */
+static id fh_in(id self, SEL sel) { return fh_std(self, sel, 0, __builtin_return_address(0)); }
+static id fh_out(id self, SEL sel) { return fh_std(self, sel, 1, __builtin_return_address(0)); }
+static id fh_err(id self, SEL sel) { return fh_std(self, sel, 2, __builtin_return_address(0)); }
+static void tool_file_handles(void) {
+    const char *off = getenv("HENGE_TOOL_STDIO");
+    Class c = objc_getClass("NSFileHandle");
+    if ((off && !strcmp(off, "0")) || !c || fh_orig[0]) return;
+    const char *names[3] = {"fileHandleWithStandardInput", "fileHandleWithStandardOutput", "fileHandleWithStandardError"};
+    IMP mine[3] = {(IMP)fh_in, (IMP)fh_out, (IMP)fh_err};
+    for (int i = 0; i < 3; i++) {
+        Method m = class_getClassMethod(c, sel_registerName(names[i]));
+        if (m) fh_orig[i] = method_setImplementation(m, mine[i]);
+    }
+}
 static char *tool_folders[9], **tool_env;
 static int tool_copies;
 void henge_tl_tool_setup(const char *const *folders, int copies, const char *const *env) {
@@ -140,6 +170,8 @@ void henge_tl_tool_setup(const char *const *folders, int copies, const char *con
     henge_tool_swift();
     tl_tool_answer("_$ss5print_9separator10terminatoryypd_S2StF", (void *)henge_tool_print);
     tl_tool_answer("_$ss10debugPrint_9separator10terminatoryypd_S2StF", (void *)henge_tool_debug_print);
+    tl_tool_answer("_$ss8readLine16strippingNewlineSSSgSb_tF", (void *)henge_tool_read_line);
+    tool_file_handles();
     tool_env = calloc((size_t)e + 1, sizeof *tool_env);
     for (int i = 0; i < e; i++) tool_env[i] = strdup(env[i]);
 }

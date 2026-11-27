@@ -88,7 +88,7 @@ final class MacAppsStore: ObservableObject {
             let found = items.filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension != "txt" }
                 .compactMap(MacApp.init(url:))
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            let images = items.filter { $0.pathExtension.lowercased() == "dmg" && !$0.lastPathComponent.hasPrefix(".") }
+            let images = items.filter { ["dmg", "zip", "pkg"].contains($0.pathExtension.lowercased()) && !$0.lastPathComponent.hasPrefix(".") }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
             await MainActor.run { (self.apps, self.images) = (found, images) }
         }
@@ -106,7 +106,7 @@ final class MacAppsStore: ObservableObject {
         }
     }
 
-    /// A .dmg (its apps and programs are copied out), an .app, or a lone program.
+    /// A .dmg, .zip or .pkg (its apps and programs are copied out), an .app, or a lone program.
     /// `copied`: iOS's own copy in Henge's temporary folder, deleted afterwards.
     func bring(in url: URL, copied temporary: Bool = false) {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -120,9 +120,12 @@ final class MacAppsStore: ObservableObject {
             }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var trouble: String?
-            if url.pathExtension.lowercased() == "dmg" {
+            let ext = url.pathExtension.lowercased()
+            if ["dmg", "zip", "pkg"].contains(ext) {
                 var err = [CChar](repeating: 0, count: 512)
-                let copied = henge_tl_import_dmg(url.path, folder.path, &err, err.count)
+                let copied = ext == "zip" ? henge_tl_import_zip(url.path, folder.path, &err, err.count)
+                    : ext == "pkg" ? henge_tl_import_pkg(url.path, folder.path, &err, err.count)
+                    : henge_tl_import_dmg(url.path, folder.path, &err, err.count)
                 if copied <= 0 {
                     trouble = String(cString: err)
                     if trouble?.isEmpty != false { trouble = "\(url.lastPathComponent) has no Mac app in it." }
@@ -187,7 +190,7 @@ struct MacAppsView: View {
                         VStack(spacing: 10) {
                             Image(systemName: "shippingbox").font(.system(size: 34)).foregroundStyle(Desk.faint)
                             Text("Nothing here yet").font(.system(size: 17, weight: .semibold))
-                            Text("Bring in a .dmg or an .app from Files, put one in Files → Henge → Mac Apps, or try Henge's sample programs.")
+                            Text("Bring in a .dmg, .zip, .pkg or an .app from Files, put one in Files → Henge → Mac Apps, or try Henge's sample programs.")
                                 .font(.system(size: 14)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
                         }
                         .padding(28).frame(maxWidth: .infinity).deskCard()
@@ -211,7 +214,7 @@ struct MacAppsView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button("A .dmg or a Program…") { picking = true }
+                        Button("A .dmg, .zip, .pkg or a Program…") { picking = true }
                         Button("An .app…") { pickingFolder = true }
                     } label: { Image(systemName: "plus") }.accessibilityLabel("Bring in a Mac app")
                 }

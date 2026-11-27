@@ -109,6 +109,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
         }
         uint64_t size = 1ull << shift;
         out->block_size = size;
+        out->contig = (desc >> 52) & 1;
         out->pa = (desc & OA_MASK & ~(size - 1)) | (va & (size - 1));
         out->attr = (cpu->mair_el1 >> (((desc >> 2) & 7) * 8)) & 0xff;
         if (!(desc & (1u << 10))) {
@@ -157,6 +158,7 @@ void hv_tlb_flush(HvCpu *cpu) {
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
+    if (hv_knob[HV_K_TLBIBLOCK] && cpu->pc_state) memset(cpu->pc_state->blk2m, 0, sizeof cpu->pc_state->blk2m), cpu->pc_state->blk1g = 0;
 }
 
 /* Clear the tables of one half (user tables are the even flags values, kernel ones odd). */
@@ -659,6 +661,21 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
     if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
+    if (hv_knob[HV_K_TLBIBLOCK] && cpu->pc_state && (w->block_size > (1ull << HV_TLB_PAGE_BITS) || w->contig)) {
+        if (w->block_size >= (1ull << 30)) __atomic_or_fetch(&cpu->pc_state->blk1g, 1ull << ((va >> 30) & 63), __ATOMIC_RELAXED);
+        else __atomic_or_fetch(&cpu->pc_state->blk2m[(va >> 27) & 63], 1ull << ((va >> 21) & 63), __ATOMIC_RELAXED);
+    }
+}
+
+/* A TLBI by VA removes the whole TLB entry holding the VA; for a block (or Contiguous run) mapped here as
+   separate pages, that is every page of it. Windows changes or splits a 2 MB mapping with one TLBI of its
+   address. Returns the region to drop (1 GB, 2 MB, or 0: just the page); the marks may say yes falsely. */
+uint64_t hv_tlb_block_span(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || !hv_knob[HV_K_TLBIBLOCK] || HV_TLB_PAGE_BITS >= 21) return 0; /* off unless HV_TLBI_BLOCK=1 */
+    if (__atomic_load_n(&p->blk1g, __ATOMIC_RELAXED) >> ((va >> 30) & 63) & 1) return 1ull << 30;
+    if (__atomic_load_n(&p->blk2m[(va >> 27) & 63], __ATOMIC_RELAXED) >> ((va >> 21) & 63) & 1) return 1ull << 21;
+    return 0;
 }
 
 /* Walks that may fill the TLB are bracketed by the CPU's walk_seq (odd while

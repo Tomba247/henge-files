@@ -346,6 +346,21 @@ extension ProjectTools {
 @_silgen_name("henge_tool_debug_print") public func hengeToolDebugPrint(_ items: [Any], separator: String, terminator: String) {
     send(items.map { String(reflecting: $0) }.joined(separator: separator) + terminator)
 }
+/// Swift's readLine as a tool calls it: a line of the tool's own input (its pipe or the terminal), nil at its end.
+@_silgen_name("henge_tool_read_line") public func hengeToolReadLine(strippingNewline: Bool) -> String? {
+    var bytes: [UInt8] = []
+    var c: CChar = 0
+    while tl_tool_stream_read(&c, 1) == 1 {
+        bytes.append(UInt8(bitPattern: c))
+        if c == 10 { break }
+    }
+    if bytes.isEmpty { return nil }
+    if strippingNewline, bytes.last == 10 {
+        bytes.removeLast()
+        if bytes.last == 13 { bytes.removeLast() }
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
 private func send(_ s: String) {
     var s = s
     s.withUTF8 { b in b.baseAddress?.withMemoryRebound(to: CChar.self, capacity: b.count) { tl_tool_print($0, b.count) } }
@@ -356,6 +371,15 @@ final class ToolMainExecutor: SerialExecutor {
     static let shared = ToolMainExecutor()
     func enqueue(_ job: UnownedJob) { tl_tool_main_job(unsafeBitCast(job, to: UnsafeMutableRawPointer.self)) }
     func asUnownedSerialExecutor() -> UnownedSerialExecutor { UnownedSerialExecutor(ordinary: self) }
+    /// What @MainActor code asks (assumeIsolated, a nonisolated caller's check): on the tool's own first thread it is.
+    func checkIsolated() {
+        guard tl_tool_on_main() == 0 else { return }
+        /* Swift 5 code on a Mac warns and goes on; HENGE_STRICT_MAINACTOR=1 makes it the Swift 6 fatal error. */
+        if getenv("HENGE_STRICT_MAINACTOR").map({ String(cString: $0) }) == "1" {
+            fatalError("not on the tool's main thread: @MainActor code ran on another thread")
+        }
+        tl_tool_off_main()
+    }
 }
 @_silgen_name("henge_tool_swift") public func hengeToolSwift() {
     let e = unsafeBitCast(ToolMainExecutor.shared.asUnownedSerialExecutor(), to: (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?).self)

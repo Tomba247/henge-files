@@ -224,6 +224,21 @@ private final class PanGate: NSObject, UIGestureRecognizerDelegate {
     init(_ allow: @escaping () -> Bool) { self.allow = allow }
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { allow() }
 }
+/// The hold to select runs beside every other gesture: nothing can cancel it once it has begun.
+private final class HoldGate: NSObject, UIGestureRecognizerDelegate {
+    /// Not on a selection's handle: that finger moves the handle.
+    var allow: (UIGestureRecognizer) -> Bool = { _ in true }
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { allow(g) }
+    /// Not with a tap: a tap clears the selection, so a hold still has to stop it.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith o: UIGestureRecognizer) -> Bool { !(o is UITapGestureRecognizer) }
+}
+/// A selection's handle is dragged only when the finger starts on one.
+private final class HandleGate: NSObject, UIGestureRecognizerDelegate {
+    let allow: (UIGestureRecognizer) -> Bool
+    init(_ allow: @escaping (UIGestureRecognizer) -> Bool) { self.allow = allow }
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { allow(g) }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith o: UIGestureRecognizer) -> Bool { false }
+}
 private final class KeyScroll: UIScrollView {
     override func touchesShouldCancel(in view: UIView) -> Bool { true }
 }
@@ -289,7 +304,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         contentMode = .redraw
         session.view = self
         setFont(size: CGFloat(UserDefaults.standard.object(forKey: "terminal.fontSize") as? Double ?? 11))
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
         insertSubview(scroller, at: 0)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
         pan.delegate = panGate
@@ -297,10 +312,17 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
         hold.minimumPressDuration = 0.35
+        hold.delegate = holdGate
+        holdGate.allow = { [weak self] g in self.map { $0.grabbing == nil && $0.handle(at: g.location(in: $0)) == nil } ?? true }
         addGestureRecognizer(hold)
-        // A finger held still is a selection, not a scroll: the scroller waits for the hold to fail (a moving finger
-        // fails it within a few points), else it takes the touch and the hold is cancelled before it can be dragged.
-        scroller.panGestureRecognizer.require(toFail: hold)
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
+        drag.delegate = handleGate
+        addGestureRecognizer(drag)
+        // Grabbing a handle wins over scrolling and the program's own pan.
+        scroller.panGestureRecognizer.require(toFail: drag)
+        pan.require(toFail: drag)
+        // A finger held still is a selection, not a scroll: the hold runs beside the scroller (a moving finger fails
+        // it within a few points and the scroller scrolls); once it begins, it stops the scroller's pan for that touch.
         addInteraction(menu)
         pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
         isAccessibilityElement = true
@@ -322,6 +344,8 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     }
     /// The own pan only where the scroller does not scroll: a program with the whole screen, or one taking the mouse.
     private lazy var panGate = PanGate { [weak self] in self?.programScrolls ?? false }
+    private let holdGate = HoldGate()
+    private lazy var handleGate = HandleGate { [weak self] g in self.map { $0.handle(at: g.location(in: $0)) != nil } ?? false }
     private var programScrolls: Bool { session.read { $0.fullScreen || ($0.mouse && $0.mouseNumbers) } }
     /// The scroller's size and position from the scrollback and offset (the bottom is the newest).
     private func syncScroller() {
@@ -385,14 +409,21 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     }
     /// Hold to select a word; drag to select more. Letting go shows what can be done with it.
     @objc private func held(_ g: UILongPressGestureRecognizer) {
-        if g.state == .began { snapToRow() }
+        if g.state == .began {
+            // The scroller lets go of this touch: switching its pan off and on cancels it, the hold keeps the finger.
+            scroller.panGestureRecognizer.isEnabled = false
+            scroller.panGestureRecognizer.isEnabled = true
+            snapToRow()
+        }
         let at = place(g.location(in: self))
         switch g.state {
         case .began:
             let w = session.read { $0.word(row: at.row, col: at.col) }
             heldAt = at
-            anchor = ((at.row, w.from), (at.row, w.to))
+            // On a space there is no word: the one cell under the finger, so something is always chosen.
+            anchor = w.to > w.from ? ((at.row, w.from), (at.row, w.to)) : ((at.row, at.col), (at.row, at.col + 1))
             selection = anchor
+            HengeLog.log("terminal", "hold began row \(at.row) col \(at.col), cols \(anchor!.from.col)..\(anchor!.to.col)")
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         case .changed:
             guard let a = anchor else { return }
@@ -404,9 +435,59 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
             if before(at, a.from) { selection = (from: at, to: a.to) }
             else { selection = (from: a.from, to: before(a.to, next) ? next : a.to) }
         case .ended, .cancelled:
+            HengeLog.log("terminal", "hold \(g.state == .ended ? "ended" : "CANCELLED"), selection \(selection.map { "\($0.from) to \($0.to)" } ?? "none")")
             guard selection != nil else { break }
             if !isFirstResponder { becomeFirstResponder() }
             menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: g.location(in: self)))
+        default: break
+        }
+        setNeedsDisplay()
+    }
+    /// Where a selection's two handles are drawn: the start's top left, the end's bottom right.
+    private func handlePoints() -> (start: CGPoint, end: CGPoint)? {
+        guard let x = selection else { return nil }
+        let first = session.read { firstRow($0) }, partial = sub > 0 && offset < session.read { $0.scrollback.count }
+        let lift = (partial ? sub : 0) + bounce
+        return (CGPoint(x: 4 + CGFloat(x.from.col) * cell.width, y: CGFloat(x.from.row - first) * cell.height + lift),
+                CGPoint(x: 4 + CGFloat(x.to.col) * cell.width, y: CGFloat(x.to.row - first + 1) * cell.height + lift))
+    }
+    /// Which handle (true the start) a finger at p is on, within reach of a fingertip.
+    private func handle(at p: CGPoint) -> Bool? {
+        guard let h = handlePoints() else { return nil }
+        // The knob sits beyond the text: above the start, below the end.
+        let s = hypot(p.x - h.start.x, p.y - (h.start.y - 4)), e = hypot(p.x - h.end.x, p.y - (h.end.y + 4))
+        guard min(s, e) < 30 else { return nil }
+        return s <= e
+    }
+    private var grabbing: Bool?
+    /// Drag a handle to choose more or less; letting go shows the menu again.
+    @objc private func dragged(_ g: UIPanGestureRecognizer) {
+        let p = g.location(in: self)
+        switch g.state {
+        case .began:
+            grabbing = handle(at: p)
+            menu.dismissMenu()
+            snapToRow()
+            UISelectionFeedbackGenerator().selectionChanged()
+        case .changed:
+            guard let start = grabbing, let x = selection else { return }
+            if p.y < cell.height { offset = min(offset + 1, session.read { $0.scrollback.count }) } else if p.y > bounds.height - cell.height { offset = max(0, offset - 1) }
+            // The finger is held a little off the text it means: below the start's knob, above the end's.
+            let at = place(CGPoint(x: p.x + cell.width / 2, y: p.y + (start ? cell.height / 2 : -cell.height / 2)))
+            func before(_ a: Place, _ b: Place) -> Bool { a.row != b.row ? a.row < b.row : a.col < b.col }
+            if start {
+                if before(at, x.to) { selection = (from: at, to: x.to) }
+                else { grabbing = false; selection = (from: x.to, to: at) }
+            } else {
+                if before(x.from, at) { selection = (from: x.from, to: at) }
+                else { grabbing = true; selection = (from: at, to: x.from) }
+            }
+            if let n = selection, n.from == x.from && n.to == x.to {} else { UISelectionFeedbackGenerator().selectionChanged() }
+        case .ended, .cancelled:
+            grabbing = nil
+            anchor = selection
+            HengeLog.log("terminal", "handle let go, selection \(selection.map { "\($0.from) to \($0.to)" } ?? "none")")
+            if selection != nil { menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: p)) }
         default: break
         }
         setNeedsDisplay()
@@ -426,6 +507,14 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
             return (e as? UIMenu)?.children.lazy.compactMap(command).first
         }
         items.append(suggestedActions.lazy.compactMap(command).first ?? UIAction(title: "Paste") { [weak self] _ in self?.deselect(); self?.paste() })
+        let all = session.read { s in (from: (row: 0, col: 0), to: (row: s.count - 1, col: s.cols)) }
+        if selection.map({ $0.from != all.from || $0.to != all.to }) ?? true {
+            items.append(UIAction(title: "Select All") { [weak self] _ in self?.choose(all) })
+        }
+        if let x = selection, x.from.row == x.to.row {
+            let r = x.from.row, w = session.read { $0.cols }
+            items.append(UIAction(title: "Select Line") { [weak self] _ in self?.choose(((r, 0), (r, w))) })
+        }
         items.append(UIAction(title: "Copy Everything") { [weak self] _ in guard let s = self?.session else { return }; s.copy(s.read { $0.allText }); self?.deselect() })
         return UIMenu(children: items)
     }
@@ -446,9 +535,17 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
     }
     override func paste(_ sender: Any?) { deselect(); paste() }
     override func copy(_ sender: Any?) { session.copy(selectedText); deselect() }
+    /// Chooses x from the menu and shows the menu again, the handles at its ends.
+    private func choose(_ x: (from: Place, to: Place)) {
+        selection = x; anchor = x; setNeedsDisplay()
+        let at = handlePoints().map { CGPoint(x: min(max($0.end.x, 20), bounds.width - 20), y: min(max($0.end.y, 20), bounds.height - 20)) } ?? center
+        DispatchQueue.main.async { [weak self] in self?.menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: at)) }
+    }
     private func deselect() { selection = nil; anchor = nil; setNeedsDisplay() }
 
-    @objc private func tapped() {
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        // A tap on a handle keeps the selection and its menu.
+        if selection != nil, handle(at: g.location(in: self)) != nil { return }
         if selection != nil { deselect(); return }
         if !isFirstResponder { becomeFirstResponder() }
     }
@@ -539,7 +636,8 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         }
         if partial { ctx.translateBy(x: 0, y: part - cell.height) }
         if bounce != 0 { ctx.translateBy(x: 0, y: bounce) }
-        let chosen = selection, firstShown = session.read { firstRow($0) }
+        // With part of a row showing, the first drawn row is the one above the first whole one.
+        let chosen = selection, firstShown = session.read { firstRow($0) } - (partial ? 1 : 0)
         let base = UIColor(white: 0.96, alpha: 1), page = backgroundColor ?? .black
         func color(_ c: UInt32) -> UIColor? {
             guard let v = TerminalScreen.rgb(c) else { return nil }
@@ -584,6 +682,17 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
                 let a = i == c.from.row ? c.from.col : 0, b = i == c.to.row ? c.to.col : row.count
                 ctx.setFillColor(TerminalLook.accent.withAlphaComponent(0.4).cgColor)
                 if b > a { ctx.fill(CGRect(x: 4 + CGFloat(a) * cell.width, y: top, width: CGFloat(b - a) * cell.width, height: cell.height)) }
+            }
+        }
+        // The handles: a stem beside the chosen text and a knob beyond it, to drag.
+        if let c = chosen {
+            ctx.setFillColor(TerminalLook.accent.cgColor)
+            for (end, p) in [(false, c.from), (true, c.to)] {
+                let y = p.row - firstShown
+                guard y >= -1, y <= rows.count else { continue }
+                let x = 4 + CGFloat(p.col) * cell.width, top = CGFloat(y) * cell.height
+                ctx.fill(CGRect(x: x - 1, y: top, width: 2, height: cell.height))
+                ctx.fillEllipse(in: CGRect(x: x - 5, y: end ? top + cell.height : top - 10, width: 10, height: 10))
             }
         }
     }

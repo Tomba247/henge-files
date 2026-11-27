@@ -341,6 +341,123 @@ static void tool_terminate_init(void) {
     if (was != (void *)tool_terminate && !g_app_terminate) g_app_terminate = (void (*)(void))was;
 }
 
+/* A trap (brk/udf: a Swift fatal error, a failed check, __builtin_trap) on a tool's thread ends that program, not the
+   app. Each tool thread gets its own Mach exception port, which the kernel asks before the task's port and before any
+   signal (Bun's SIGTRAP handler ends the app). The handler moves the thread to tool_trapped, which ends the program
+   with 133, the code a shell gives SIGTRAP. Left alone, so they go on as before: brk #0 (a debugger's breakpoint) and
+   the app's own JIT brks (#0xf00d, #0x69). HENGE_TOOL_TRAPS=0 turns it off. */
+#include <mach/arm/thread_status.h>
+static mach_port_t g_trap_port;
+static pthread_once_t g_trap_once = PTHREAD_ONCE_INIT;
+#pragma pack(push, 4)
+typedef struct {
+    mach_msg_header_t head;
+    NDR_record_t ndr;
+    exception_type_t exception;
+    mach_msg_type_number_t ncode;
+    int64_t code[2];
+    int flavor;
+    mach_msg_type_number_t nstate;
+    natural_t state[614];
+    mach_msg_trailer_t trailer;
+} TlTrapAsk;
+typedef struct {
+    mach_msg_header_t head;
+    NDR_record_t ndr;
+    kern_return_t ret;
+    int flavor;
+    mach_msg_type_number_t nstate;
+    natural_t state[614];
+} TlTrapReply;
+#pragma pack(pop)
+static void tool_trapped(unsigned long insn) {
+    TlToolRun *r = pthread_getspecific(g_tool_key);
+    if (!r) tool_call_stack_run(&r); /* a thread of the system's running the tool's code: the tool's own trap */
+    if (!r) { if (g_app_terminate) g_app_terminate(); abort(); }
+    char why[200];
+    int n = snprintf(why, sizeof why, "terminated: the tool hit a trap (a Swift fatal error or a failed check; instruction 0x%08lx)%s\n", insn,
+                     tl_tool_away ? " (Henge is in the background, where iOS gives it no GPU)" : "");
+    if (n >= (int)sizeof why) n = sizeof why - 1;
+    tl_log("%s: %.*s", r->exe->path, n - 1, why);
+    tool_text_to(r, 2, why, (size_t)n);
+    void *here[40];
+    tool_say_stack(r, "trapped at", here, backtrace(here, 40));
+    if (!r->keeps && pthread_equal(pthread_self(), r->thread)) {
+        r->code = 133;
+        pthread_exit(NULL);
+    }
+    tool_done(r, 133, 1);
+    for (;;) pause();
+}
+static void *tool_trap_loop(void *x) {
+    (void)x;
+    pthread_setname_np("tool traps");
+    static TlTrapAsk m;
+    static TlTrapReply y;
+    for (;;) {
+        memset(&m, 0, sizeof m.head);
+        if (mach_msg(&m.head, MACH_RCV_MSG, 0, sizeof m, g_trap_port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) != MACH_MSG_SUCCESS) continue;
+        memset(&y, 0, sizeof y);
+        y.head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(m.head.msgh_bits), 0);
+        y.head.msgh_remote_port = m.head.msgh_remote_port;
+        y.head.msgh_id = m.head.msgh_id + 100;
+        y.ndr = NDR_record;
+        y.ret = KERN_FAILURE; /* not ours: the kernel goes on to the task's port, then the signal */
+        y.head.msgh_size = (mach_msg_size_t)offsetof(TlTrapReply, flavor);
+        /* 2406: mach_exception_raise_state; its code[] is always 2 long, then flavor and the state. */
+        if (m.head.msgh_id == 2406 && m.ncode == 2 && m.flavor == ARM_THREAD_STATE64 && m.nstate >= ARM_THREAD_STATE64_COUNT) {
+            arm_thread_state64_t st;
+            memcpy(&st, m.state, sizeof st);
+            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
+            uint32_t insn = 0;
+            vm_size_t got = 0;
+            int ours = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)pc, 4, (vm_address_t)&insn, &got) == KERN_SUCCESS && got == 4) {
+                if ((insn & 0xffe0001f) == 0xd4200000) { /* brk #imm */
+                    unsigned imm = (insn >> 5) & 0xffff;
+                    ours = imm != 0 && imm != 0xf00d && imm != 0x69;
+                } else if ((insn & 0xffff0000) == 0) ours = 1; /* udf */
+            }
+            if (ours) {
+                uintptr_t sp = ((uintptr_t)arm_thread_state64_get_sp(st) - 512) & ~(uintptr_t)15;
+                st.__x[0] = insn;
+                arm_thread_state64_set_sp(st, sp);
+                arm_thread_state64_set_lr_fptr(st, (void *)(pc + 4)); /* the trap shows in its backtrace */
+                arm_thread_state64_set_pc_fptr(st, tool_trapped);
+                y.ret = KERN_SUCCESS;
+                y.flavor = ARM_THREAD_STATE64;
+                y.nstate = ARM_THREAD_STATE64_COUNT;
+                memcpy(y.state, &st, sizeof st);
+                y.head.msgh_size = (mach_msg_size_t)(offsetof(TlTrapReply, state) + sizeof st);
+            }
+        }
+        mach_msg(&y.head, MACH_SEND_MSG, y.head.msgh_size, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    }
+    return NULL;
+}
+static void tool_trap_init(void) {
+    const char *off = getenv("HENGE_TOOL_TRAPS");
+    if (off && off[0] == '0') return;
+    mach_port_t p;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p) != KERN_SUCCESS) return;
+    if (mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) return;
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, tool_trap_loop, NULL)) { pthread_attr_destroy(&a); return; }
+    pthread_attr_destroy(&a);
+    g_trap_port = p;
+}
+static void tool_trap_watch(void) {
+    pthread_once(&g_trap_once, tool_trap_init);
+    if (!g_trap_port) return;
+    mach_port_t self = mach_thread_self();
+    thread_set_exception_ports(self, EXC_MASK_BREAKPOINT | EXC_MASK_BAD_INSTRUCTION, g_trap_port,
+                               (exception_behavior_t)(EXCEPTION_STATE | MACH_EXCEPTION_CODES), ARM_THREAD_STATE64);
+    mach_port_deallocate(mach_task_self(), self);
+}
+
 /* Where a thread of the program waits, it ends when it is time to. */
 static void tool__exit(int code);
 static void tool_point(void) {
@@ -356,6 +473,7 @@ static void *tool_thread_start(void *x) {
     void *r;
     pthread_setspecific(g_tool_key, t.run);
     tool_enter_folder(t.run);
+    tool_trap_watch();
     pthread_cleanup_push(tool_thread_gone, t.run);
     r = t.fn(t.arg);
     pthread_cleanup_pop(1);
@@ -506,8 +624,18 @@ static int tool_fstat(int fd, struct stat *st) {
 }
 void tl_tool_stream_write(int fd, const char *p, size_t n) { tool_text_to(&g_tool, fd, p, n); }
 long tl_tool_stream_read(char *p, size_t n) { return (long)tool_read(0, p, n); }
+/* The descriptor 0, 1 or 2 is (-1: its output callback) for the tool the code at caller belongs to: its
+   thread's, or, on a system thread such as a dispatch queue's, that of the tool image the call came from.
+   -2 when it belongs to no tool. */
+int tl_tool_std(int n, const void *caller) {
+    TlToolRun *r = tool_run_of(caller);
+    return !r || r == &g_tool_none || n < 0 || n > 2 ? -2 : r->std[n];
+}
 static int tool_in_read_first(void *c, char *p, int n) { (void)c; return (int)tl_tool_stream_read(p, (size_t)n); }
 static int tool_getchar(void) { char c; return tl_tool_stream_read(&c, 1) == 1 ? (unsigned char)c : EOF; }
+/* scanf and vscanf read the tool's own input, as getchar does: unbound they read Henge's stdin and fail with EAGAIN. */
+static int tool_vscanf(const char *fmt, va_list ap) { return vfscanf(g_tool_in, fmt, ap); }
+static int tool_scanf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); int n = vfscanf(g_tool_in, fmt, ap); va_end(ap); return n; }
 static int tool_fileno(FILE *f) { return f == g_tool_in ? 0 : fileno(f); }
 static int tool_isatty(int fd) {
     if (fd >= 0 && fd <= 2) { errno = ENOTTY; return 0; }
@@ -565,6 +693,21 @@ static int tool_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int n = tool_vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return n;
+}
+/* dprintf(2, ...) goes where the tool's write(2, ...) goes (libc's own write is not the tool's). */
+static int tool_vdprintf(int fd, const char *fmt, va_list ap) {
+    char *b = NULL;
+    int n = vasprintf(&b, fmt, ap);
+    if (n > 0 && tool_write(fd, b, (size_t)n) < 0) n = -1;
+    free(b);
+    return n;
+}
+static int tool_dprintf(int fd, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = tool_vdprintf(fd, fmt, ap);
     va_end(ap);
     return n;
 }
@@ -694,7 +837,21 @@ static int tool_fcntl(int fd, int cmd, ...) {
     if (!rc && cmd == F_GETPATH) tool_path_back(&g_tool, arg);
     return rc;
 }
-static int tool_access(const char *p, int m) { TOOL_PATH(p); return access(p, m); }
+/* iOS refuses X_OK on files in the app's data folders, though their mode says 755 and
+   Henge runs them itself. Answer X_OK from the mode bits so which(), os.access and
+   "test -x" agree with what Henge can actually run. */
+static int tool_x_ok(int rc, int m, int at, const char *p, int fl) {
+    if (!rc || !(m & X_OK) || (errno != EPERM && errno != EACCES)) return rc;
+    int e = errno; struct stat st;
+    if (fstatat(at, p, &st, fl & AT_SYMLINK_NOFOLLOW) || !(st.st_mode & 0111) ||
+        faccessat(at, p, m & ~X_OK, fl)) { errno = e; return rc; }
+    return 0;
+}
+static int tool_access(const char *p, int m) { TOOL_PATH(p); return tool_x_ok(access(p, m), m, AT_FDCWD, p, 0); }
+static int tool_faccessat(int at, const char *p, int m, int fl) {
+    if (at == AT_FDCWD || p[0] == '/') { TOOL_PATH(p); return tool_x_ok(faccessat(at, p, m, fl), m, at, p, fl); }
+    return tool_x_ok(faccessat(at, p, m, fl), m, at, p, fl);
+}
 static int tool_stat(const char *p, struct stat *st) { TOOL_PATH(p); return stat(p, st); }
 static int tool_lstat(const char *p, struct stat *st) { TOOL_PATH(p); return lstat(p, st); }
 static int tool_statfs(const char *p, struct statfs *st) { TOOL_PATH(p); return statfs(p, st); }
@@ -726,6 +883,15 @@ static int tool_key_create(pthread_key_t *key, void (*dtor)(void *)) {
     if (!rc && g_tool.nkeys < 128) g_tool.keys[g_tool.nkeys++] = *key;
     pthread_mutex_unlock(&g_tool_lock);
     return rc;
+}
+/* A key the tool deletes itself is no longer its own: the system hands that number out again (another copy's
+   thread-local variables), and deleting it once more when the run ends wiped them mid-run (Python's tstate). */
+static int tool_key_delete(pthread_key_t key) {
+    pthread_mutex_lock(&g_tool_lock);
+    for (int i = 0; i < g_tool.nkeys; i++)
+        if (g_tool.keys[i] == key) { g_tool.keys[i] = g_tool.keys[--g_tool.nkeys]; break; }
+    pthread_mutex_unlock(&g_tool_lock);
+    return pthread_key_delete(key);
 }
 
 /* ---- a tool's environment, folder and files ---- */
@@ -775,6 +941,10 @@ static int tool_unsetenv(const char *name) {
 static char ***tool_NSGetEnviron(void) { TlToolRun *r = &g_tool; return &r->env; }
 static int *tool_NSGetArgc(void) { TlToolRun *r = &g_tool; return &r->argc; }
 static char ***tool_NSGetArgv(void) { TlToolRun *r = &g_tool; return (char ***)&r->argv; }
+/* Swift tools: CommandLine.argc / CommandLine.arguments read the app's argv in libswiftCore. */
+extern void *henge_tool_swift_args(int argc, const char *const *argv);
+static int tool_swift_argc(void) { TlToolRun *r = &g_tool; return r->argc; }
+static void *tool_swift_arguments(void) { TlToolRun *r = &g_tool; return henge_tool_swift_args(r->argc, (const char *const *)r->argv); }
 
 static int tool_chdir(const char *path) {
     TOOL_PATH(path);
@@ -826,6 +996,7 @@ static void tool_as(TlToolRun *r, void (^block)(void)) {
     pthread_setspecific(g_tool_key, r);
     int moved = !was && r->cwd && g_thread_chdir;
     if (moved) g_thread_chdir(r->cwd);
+    if (!was && !pthread_main_np()) tool_trap_watch(); /* a Swift fatal error in the block ends the tool, not the app */
     char what[400];
     if (!pthread_main_np()) block();
     else if (tl_tool_guard(tool_call_block, (void *)block, what, sizeof what)) { /* the app's main thread goes on */
@@ -1244,6 +1415,24 @@ void tl_tool_main_job(void *job) {
         free(j); /* its program has ended */
     pthread_mutex_unlock(&g_tool_lock);
 }
+/* Whether this thread is the first thread of a running tool: where its main actor's jobs run (checkIsolated). */
+int tl_tool_on_main(void) {
+    TlToolRun *r = pthread_getspecific(g_tool_key);
+    /* Also the app's main thread while it runs a block the tool put on DispatchQueue.main (tool_as): on a Mac both are
+       the main thread, and @MainActor code there (assumeIsolated in a main-queue block) is right. */
+    return r && (pthread_equal(pthread_self(), r->thread) || pthread_main_np());
+}
+/* @MainActor code ran off the tool's main thread: said once per run, in its standard error and Henge's log. */
+void tl_tool_off_main(void) {
+    TlToolRun *r = pthread_getspecific(g_tool_key);
+    if (!r) tool_call_stack_run(&r);
+    static TlToolRun *said;
+    if (!r || said == r) return;
+    said = r;
+    static const char m[] = "warning: @MainActor code ran on another thread (data race risk); going on as macOS does for Swift 5 code\n";
+    tl_log("%s: %.*s", r->exe->path, (int)sizeof m - 2, m);
+    tool_text_to(r, 2, m, sizeof m - 1);
+}
 static void tool_swift_drain(void) {
     TlToolRun *r = &g_tool;
     for (;;) {
@@ -1335,6 +1524,8 @@ void tl_tool_print(const char *p, size_t n) {
     tool_text_to(r ? r : &g_tool_none, 1, p, n);
 }
 
+#include <CoreFoundation/CoreFoundation.h>
+static CFRunLoopRunResult tool_cf_runinmode(CFRunLoopMode mode, CFTimeInterval secs, Boolean once);
 static void *tool_lookup(const char *sym, int ns) {
     for (int i = 0; i < 8 && g_tool_answers[i].name; i++)
         if (!strcmp(sym, g_tool_answers[i].name)) return g_tool_answers[i].fn;
@@ -1364,14 +1555,16 @@ static void *tool_lookup(const char *sym, int ns) {
         {"_fwrite", (void *)tool_fwrite}, {"_fputs", (void *)tool_fputs}, {"_fputc", (void *)tool_fputc}, {"_putc", (void *)tool_fputc},
         {"_putchar", (void *)tool_putchar}, {"_puts", (void *)tool_puts}, {"_printf", (void *)tool_printf},
         {"_fprintf", (void *)tool_fprintf}, {"_vfprintf", (void *)tool_vfprintf}, {"_vprintf", (void *)tool_vprintf},
+        {"_dprintf", (void *)tool_dprintf}, {"_vdprintf", (void *)tool_vdprintf},
         {"_mmap", (void *)tool_mmap}, {"_munmap", (void *)tool_munmap}, {"_vm_allocate", (void *)tool_vm_allocate},
-        {"_vm_deallocate", (void *)tool_vm_deallocate}, {"_open", (void *)tool_open}, {"_access", (void *)tool_access}, {"_stat", (void *)tool_stat},
+        {"_vm_deallocate", (void *)tool_vm_deallocate}, {"_open", (void *)tool_open}, {"_access", (void *)tool_access}, {"_faccessat", (void *)tool_faccessat}, {"_stat", (void *)tool_stat},
         {"_lstat", (void *)tool_lstat}, {"_statfs", (void *)tool_statfs}, {"_mkdir", (void *)tool_mkdir}, {"_unlink", (void *)tool_unlink},
         {"_remove", (void *)tool_remove}, {"_opendir", (void *)tool_opendir}, {"_readlink", (void *)tool_readlink}, {"_rename", (void *)tool_rename},
         {"_link", (void *)tool_link}, {"_symlink", (void *)tool_symlink}, {"_clonefile", (void *)tool_clonefile}, {"_copyfile", (void *)tool_copyfile},
         {"_realpath$DARWIN_EXTSN", (void *)tool_realpath}, {"_fcntl", (void *)tool_fcntl}, {"_close", (void *)tool_close},
         {"_getenv", (void *)tool_getenv}, {"_setenv", (void *)tool_setenv}, {"_unsetenv", (void *)tool_unsetenv}, {"_putenv", (void *)tool_putenv},
         {"__NSGetEnviron", (void *)tool_NSGetEnviron}, {"__NSGetArgc", (void *)tool_NSGetArgc}, {"__NSGetArgv", (void *)tool_NSGetArgv},
+        {"_$ss11CommandLineO4argcs5Int32VvgZ", (void *)tool_swift_argc}, {"_$ss11CommandLineO9argumentsSaySSGvgZ", (void *)tool_swift_arguments},
         {"_read", (void *)tool_read}, {"_read$NOCANCEL", (void *)tool_read}, {"_fstat", (void *)tool_fstat}, {"_isatty", (void *)tool_isatty}, {"_fileno", (void *)tool_fileno},
         {"_lseek", (void *)tool_lseek}, {"_ioctl", (void *)tool_ioctl},
         {"_posix_spawn", (void *)tool_posix_spawn}, {"_posix_spawnp", (void *)tool_posix_spawn},
@@ -1380,10 +1573,10 @@ static void *tool_lookup(const char *sym, int ns) {
         {"_posix_spawn_file_actions_addclose", (void *)tool_fa_close}, {"_posix_spawn_file_actions_addinherit_np", (void *)tool_fa_inherit},
         {"_posix_spawn_file_actions_addchdir_np", (void *)tool_fa_chdir}, {"_posix_spawn_file_actions_addchdir", (void *)tool_fa_chdir},
         {"_waitpid", (void *)tool_waitpid}, {"_waitpid$NOCANCEL", (void *)tool_waitpid}, {"_wait4", (void *)tool_wait4}, {"_kill", (void *)tool_kill},
-        {"_pselect", (void *)tool_pselect}, {"_pselect$DARWIN_EXTSN", (void *)tool_pselect}, {"_pselect$1050", (void *)tool_pselect}, {"_pipe", (void *)tool_pipe}, {"_fclose", (void *)tool_fclose}, {"_close$NOCANCEL", (void *)tool_close}, {"_perror", (void *)tool_perror}, {"_getchar", (void *)tool_getchar}, {"_err", (void *)tool_err}, {"_errx", (void *)tool_errx}, {"_warn", (void *)tool_warn}, {"_warnx", (void *)tool_warnx}, {"___assert_rtn", (void *)tool_assert},
+        {"_pselect", (void *)tool_pselect}, {"_pselect$DARWIN_EXTSN", (void *)tool_pselect}, {"_pselect$1050", (void *)tool_pselect}, {"_pipe", (void *)tool_pipe}, {"_fclose", (void *)tool_fclose}, {"_close$NOCANCEL", (void *)tool_close}, {"_perror", (void *)tool_perror}, {"_getchar", (void *)tool_getchar}, {"_scanf", (void *)tool_scanf}, {"_vscanf", (void *)tool_vscanf}, {"_err", (void *)tool_err}, {"_errx", (void *)tool_errx}, {"_warn", (void *)tool_warn}, {"_warnx", (void *)tool_warnx}, {"___assert_rtn", (void *)tool_assert},
         {"_system", (void *)tool_system}, {"_popen", (void *)tool_popen}, {"_pclose", (void *)tool_pclose},
         {"_fork", (void *)tool_no_fork}, {"_vfork", (void *)tool_no_fork},
-        {"_dispatch_apply", (void *)tool_dispatch_apply}, {"_dispatch_async", (void *)tool_dispatch_async},
+        {"_CFRunLoopRunInMode", (void *)tool_cf_runinmode}, {"_dispatch_apply", (void *)tool_dispatch_apply}, {"_dispatch_async", (void *)tool_dispatch_async},
         {"_dispatch_group_async", (void *)tool_dispatch_group_async}, {"_dispatch_sync", (void *)tool_dispatch_sync},
         {"_dispatch_barrier_async", (void *)tool_dispatch_barrier_async}, {"_pthread_create", (void *)tool_pthread_create}, {"_nanosleep", (void *)tool_nanosleep},
         {"_usleep", (void *)tool_usleep}, {"_pthread_cond_wait", (void *)tool_cond_wait},
@@ -1394,6 +1587,7 @@ static void *tool_lookup(const char *sym, int ns) {
         {"_clock_gettime", (void *)tool_clock_gettime}, {"_accept", (void *)tool_accept}, {"_recv", (void *)tool_recv},
         {"_socket", (void *)tool_socket}, {"_select", (void *)tool_select}, {"_select$DARWIN_EXTSN", (void *)tool_select},
          {"_setvbuf", (void *)tool_zero}, {"_pthread_key_create", (void *)tool_key_create},
+        {"_pthread_key_delete", (void *)tool_key_delete},
     };
     for (size_t i = 0; i < sizeof table / sizeof *table; i++)
         if (!strcmp(sym, table[i].name)) return table[i].fn;
@@ -1458,12 +1652,78 @@ static TlImage *tool_load(const char *path, int own_objc, char *err, size_t errl
 }
 TlImage *tl_load_tool(const char *path, char *err, size_t errlen) { return tool_load(path, 0, err, errlen); }
 
+
+/* A program's main here is not the app's main thread, so its run loop has nothing to wait on and
+   RunLoop.run(until:) returns at once. On the program's threads a wait now lasts until its time is up,
+   while the app's main thread does the work queued for it. HENGE_TOOL_RUNLOOP=0 turns this off. */
+#include <objc/runtime.h>
+#include <objc/message.h>
+#include <CoreFoundation/CoreFoundation.h>
+static IMP g_rl_until, g_rl_mode, g_rl_run;
+static void tool_rl_nap(double left) {
+    if (left > 0.01) left = 0.01;
+    if (left > 0) usleep((useconds_t)(left * 1e6));
+    tool_point();
+}
+static double tool_rl_when(id date) {
+    return date ? CFDateGetAbsoluteTime((CFDateRef)date) : CFAbsoluteTimeGetCurrent() + 1e9;
+}
+static BOOL tool_rl_runmode(id self, SEL cmd, id mode, id date) {
+    BOOL got = ((BOOL (*)(id, SEL, id, id))g_rl_mode)(self, cmd, mode, date);
+    if (got || !pthread_getspecific(g_tool_key)) return got;
+    tool_rl_nap(tool_rl_when(date) - CFAbsoluteTimeGetCurrent());
+    return YES;
+}
+static void tool_rl_rununtil(id self, SEL cmd, id date) {
+    if (!pthread_getspecific(g_tool_key)) { ((void (*)(id, SEL, id))g_rl_until)(self, cmd, date); return; }
+    double end = tool_rl_when(date);
+    SEL rm = sel_registerName("runMode:beforeDate:");
+    id def = (id)kCFRunLoopDefaultMode;
+    while (CFAbsoluteTimeGetCurrent() < end) {
+        BOOL got = ((BOOL (*)(id, SEL, id, id))g_rl_mode)(self, rm, def, date);
+        if (!got) tool_rl_nap(end - CFAbsoluteTimeGetCurrent());
+        else tool_point();
+    }
+}
+static void tool_rl_runforever(id self, SEL cmd) {
+    if (!pthread_getspecific(g_tool_key)) { ((void (*)(id, SEL))g_rl_run)(self, cmd); return; }
+    tool_rl_rununtil(self, sel_registerName("runUntilDate:"), nil);
+}
+static void tool_rl_install(void) {
+    const char *off = getenv("HENGE_TOOL_RUNLOOP");
+    if (off && *off == '0') return;
+    Class c = objc_getClass("NSRunLoop");
+    if (!c) return;
+    Method m1 = class_getInstanceMethod(c, sel_registerName("runMode:beforeDate:"));
+    Method m2 = class_getInstanceMethod(c, sel_registerName("runUntilDate:"));
+    Method m3 = class_getInstanceMethod(c, sel_registerName("run"));
+    if (!m1 || !m2 || !m3) return;
+    g_rl_mode = method_getImplementation(m1);
+    g_rl_until = method_getImplementation(m2);
+    g_rl_run = method_getImplementation(m3);
+    method_setImplementation(m1, (IMP)tool_rl_runmode);
+    method_setImplementation(m2, (IMP)tool_rl_rununtil);
+    method_setImplementation(m3, (IMP)tool_rl_runforever);
+}
+/* CFRunLoopRunInMode called by the program itself. */
+static CFRunLoopRunResult tool_cf_runinmode(CFRunLoopMode mode, CFTimeInterval secs, Boolean once) {
+    CFRunLoopRunResult got = CFRunLoopRunInMode(mode, secs, once);
+    const char *off = getenv("HENGE_TOOL_RUNLOOP");
+    if (got != kCFRunLoopRunFinished || !pthread_getspecific(g_tool_key) || (off && *off == '0')) return got;
+    double end = CFAbsoluteTimeGetCurrent() + secs;
+    while (CFAbsoluteTimeGetCurrent() < end) tool_rl_nap(end - CFAbsoluteTimeGetCurrent());
+    return kCFRunLoopRunTimedOut;
+}
+static pthread_once_t g_rl_once = PTHREAD_ONCE_INIT;
+
 static void tool_thread_end(void *x) { tool_done(x, ((TlToolRun *)x)->code, 0); }
 static void *tool_thread(void *x) {
     TlToolRun *r = x;
     pthread_setname_np("tool");
     pthread_setspecific(g_tool_key, r);
     tool_enter_folder(r);
+    tool_trap_watch();
+    pthread_once(&g_rl_once, tool_rl_install);
     pthread_cleanup_push(tool_thread_end, r);
     run_initializers(r->exe);
     r->code = r->entry ? ((int (*)(int, const char **))r->entry)(r->argc, r->argv) : tl_run_main(r->exe, r->argc, r->argv, (const char **)r->env);
@@ -1669,6 +1929,51 @@ int tl_tool_run(TlImage *tool, int argc, const char **argv, void (*output)(void 
 /* ---- by path: copies of tools kept for the next time ---- */
 
 static int tool_most(const char *path, int argc, const char **argv);
+/* gnulib's own posix_spawn (bison, m4, diffutils...): gl_posix_spawn_internal forks, and a tool cannot, so every
+   "m4 subprocess failed: Function not implemented". HENGE_TOOL_GNULIB_SPAWN=1 (in the app's environment or the
+   tool's own) points that function at Henge's spawn instead, each time a tool starts. Off unless set. */
+typedef struct { int tag; int pad; union { struct { int fd; } close; struct { int fd, newfd; } dup2;
+    struct { int fd; char *path; int oflag; mode_t mode; } open; struct { char *path; } chdir; struct { int fd; } fchdir; } u; } TlGlAction;
+typedef struct { int allocated, used; TlGlAction *actions; int pad[16]; } TlGlActions;
+static int tool_gl_spawn(pid_t *pid, const char *file, const TlGlActions *gfa, const void *attr, char *const argv[], char *const envp[], int use_path) {
+    (void)attr, (void)use_path; /* tool_posix_spawn already finds a bare name on PATH */
+    void *fa = NULL;
+    int e = 0;
+    for (int i = 0; gfa && !e && i < gfa->used; i++) {
+        const TlGlAction *a = &gfa->actions[i];
+        switch (a->tag) {
+        case 0: e = tool_fa_close(&fa, a->u.close.fd); break;
+        case 1: e = tool_fa_dup2(&fa, a->u.dup2.fd, a->u.dup2.newfd); break;
+        case 2: e = tool_fa_open(&fa, a->u.open.fd, a->u.open.path, a->u.open.oflag, a->u.open.mode); break;
+        case 3: e = tool_fa_chdir(&fa, a->u.chdir.path); break;
+        case 4: e = tool_fa_fchdir(&fa, a->u.fchdir.fd); break;
+        default: tl_log("gnulib spawn of %s: file action %d is not known", file, a->tag); e = EINVAL;
+        }
+    }
+    if (!e) e = tool_spawn_for(&g_tool, pid, file, &fa, argv, envp, NULL, NULL);
+    tool_fa_destroy(&fa);
+    return e;
+}
+static int tool_gl_spawn_on(char *const *env) {
+    const char *on = getenv("HENGE_TOOL_GNULIB_SPAWN");
+    if (on && on[0] == '1') return 1;
+    for (; env && *env; env++)
+        if (!strncmp(*env, "HENGE_TOOL_GNULIB_SPAWN=1", 25)) return 1;
+    return 0;
+}
+static void tool_gnulib_spawn_patch(TlImage *im, char *const *env) {
+    if (!im || !tool_gl_spawn_on(env)) return;
+    size_t room = 0;
+    uint32_t *at = tl_image_local_symbol(im, "_gl_posix_spawn_internal", &room);
+    if (!at) return; /* most tools have none */
+    const uintptr_t to = (uintptr_t)tool_gl_spawn;
+    const uint32_t jump[4] = {0x58000050 /* ldr x16, #8 */, 0xd61f0200 /* br x16 */, (uint32_t)to, (uint32_t)(to >> 32)};
+    if (!memcmp(at, jump, sizeof jump)) return; /* this copy has it already */
+    if (room < sizeof jump) { tl_log("gnulib spawn: no room to patch (%zu bytes)", room); return; }
+    code_write(at, jump, sizeof jump);
+    code_finish(at, sizeof jump);
+    tl_log("gnulib spawn: gl_posix_spawn_internal now uses Henge's spawn");
+}
 typedef struct TlToolCopy { char *path; dev_t dev; ino_t ino; time_t mtime; off_t size; TlImage *im; int busy, slot; struct TlToolCopy *next; } TlToolCopy;
 static TlToolCopy *g_tool_copies;
 static pthread_mutex_t g_tool_load_lock = PTHREAD_MUTEX_INITIALIZER; /* one is loaded at a time */
@@ -1814,6 +2119,7 @@ static int tool_run_child(TlToolChild *c) {
         return 127;
     }
     r->argc = c->argc, r->argv = tool_args(c->path, &r->argc, (const char **)c->argv), r->env = copy_strings(c->env, NULL), r->cwd = c->cwd ? strdup(c->cwd) : NULL;
+    tool_gnulib_spawn_patch(t->im, r->env);
     for (int i = 0; i < 3; i++) r->std[i] = c->std[i];
     if (parent) r->output = parent->output, r->context = parent->context;
     r->kill = c->kill;
@@ -1840,6 +2146,7 @@ int tl_tool_command(const char *path, int argc, const char **argv, const char **
         return 127;
     }
     r->argc = argc, r->argv = tool_args(found, &r->argc, argv), r->output = output, r->context = context, r->env = tool_env_with(environ, env);
+    tool_gnulib_spawn_patch(t->im, r->env);
     r->cwd = cwd ? strdup(cwd) : NULL, r->command = cwd;
     int code = tool_run_it(r);
     tool_give(t);
