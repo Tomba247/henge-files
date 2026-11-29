@@ -1,6 +1,7 @@
 # Building bcd on the phone, inside Henge: where we are
 
-Handoff notes for the next session. Written 2026-11-28, Henge build 101.178.
+Handoff notes for the next session. Written 2026-11-28, updated 2026-11-29
+(sections 4.9 to 4.12, 5, 6, 7 and 8). Henge build 101.178.
 
 This file describes the attempt to run the whole bcd build (914 steps) on the
 iPhone itself, inside the Henge app's own terminal, with no Mac and no VM. It
@@ -273,7 +274,70 @@ MoltenVK v1.4.2 (commit db66022459ffb663aa2b50f6b018bc2e124f5edf):
 
 ---
 
+### 4.9 The Windows cross-compiler (llvm-mingw)
+
+`bcd-fork/toolchains/llvm-mingw-20260421-ucrt-macos-universal` runs on the
+phone. In its `bin`, the names `<target>-w64-mingw32-clang` and `-clang++` are
+links to one small shell script (`clang-target-wrapper.sh`); `-windres`,
+`llvm-windres` and `llvm-rc` are real programs. From the shell the script
+names work. Python cannot start a `#!` script directly here: run it as
+`[nbash, script, ...]`.
+
+### 4.10 A tool cannot start another tool: `henge-windres.py`
+
+A compiled program running inside Henge cannot launch another program
+(`posix_spawn failed`). The shell and Python can. This broke `windres`, which
+starts clang to pre-read the `.rc` file ("windres version.rc failed", steps
+426, 428, 429).
+
+`docs/bcd-phone-build/henge-windres.py` (lives in `Shared`) does the two halves
+as separate runs:
+
+    clang -E -xc -DRC_INVOKED [-I/-D/-U ...] in.rc -o out.henge-pp.rc
+    windres --no-preprocess -I <folder of in.rc> ... (in.rc swapped for the temp file)
+
+Do not add `-P` to the first line: the line markers are needed, without them
+llvm-rc says "Invalid token". The temp file is always removed.
+
+    python3 -I henge-windres.py REAL_WINDRES CLANG [windres arguments...]
+
+`bcd-build` sets `HENGE_WINDRES_HELPER` and, in the copies of step scripts it
+makes (`*.henge.sh`), turns a line `WINDRES="$MINGW/<target>-windres"` into a
+shell function that calls the helper. `HENGE_WINDRES_SH` picks a different
+shell for the wrapper script. `HENGE_PLAIN_SCRIPTS=1` turns all rewriting off.
+Tested by hand for arm64ec and i686, and in the real build: step 429 passes
+with it. Step 426 still fails for a related reason: a Python script in the
+step starts the `#!` clang name itself.
+
+### 4.11 `ar` is a stand-in: `ws-pack.py`, `archeck.py`
+
+`T/bin/ar` can only create libraries: no `d`, `x` or `t`. `llvm-objcopy`
+returns 127 when the code area is full.
+
+- `ws-pack.py OBJDIR OUTDIR`: does the last stage of
+  `build/wineserver/build.sh` (step 412) by hand: swaps in the patched objects
+  and renames the 12 clashing names (what `llvm-objcopy --redefine-sym` would
+  do).
+- `archeck.py LIB.a FOLDER`: checks that every object inside a library matches
+  the object files in a folder.
+
+### 4.12 Other limits found
+
+- A C++ program built and run inside Henge cannot catch its own exceptions
+  (ends with 134). This blocks step 424. Needs a fix in Henge itself.
+- After very many Python starts in one launch, every extension module fails to
+  import (`ImportError ... PyInit_`). Do not drive loops from Python; restart
+  Henge. Check: `python3 -I -c "import _struct,math,zlib"`.
+- When the code area is full, tools return 127 and `henge-native.log` says
+  "the executable region is full". Count those lines before a long run.
+
 ## 5. Limits of the Henge shell to remember
+
+- The built-in bash drops one argument on `shift N` inside a function.
+- Neither shell runs `for ((i=A; i<B; i++)); do`. `bcd-build` rewrites these
+  in its script copies.
+- Empty arrays and `<(...)` are broken in both shells. `set -e` is unreliable.
+- `getconf` does not exist: pass `JOBS=1`.
 
 - No `cd -` (no OLDPWD). Always use full paths.
 - `head -c`, `tail -c`, `wc -c` give wrong answers. Use python for sizes.
@@ -295,6 +359,8 @@ MoltenVK v1.4.2 (commit db66022459ffb663aa2b50f6b018bc2e124f5edf):
 - Do not put a `.git` folder in Projects (slow start).
 - `bin-next/make` crashed Henge at step 251. Use `gnumake` only.
 - After any crash: read the logs first, explain, and ask before running again.
+- **Step 326 crashes Henge. Never run it on the phone.**
+- cmake's own downloader crashes Henge; fetch files another way first.
 
 ---
 
@@ -307,13 +373,30 @@ MoltenVK v1.4.2 (commit db66022459ffb663aa2b50f6b018bc2e124f5edf):
 | 264 | MoltenVK v1.4.2 | built with cmake + ninja, staged, **not run** |
 | 265 | Mesa 25.0.7 | built with meson + ninja, staged, **not run** |
 | 266 | | not needed |
-| 267 to 269 | checks: `tests/host/check-playport-mesa-profile.py`, `check-kk-vt-interp.py`, `check-kk-lsfg.py` | **not run**; waiting for the user |
-| 270 | cache restore | not started |
-| 271 | `build/mesa-ios/build-kosmickrisp-bcd.sh` | not started; see section 8 |
-| 272 to 274 | follow-on | not started |
-| 275 to 276 | shader translator | not started |
-| 277 to 280 | patched MoltenVK | not started |
-| 281 onward | Wine patches and the rest | not started |
+| 267 | check | failed (nbash `BASH_SOURCE`); does not block |
+| 268 to 400 | KosmicKrisp, shader translator, patched MoltenVK, Wine patches and more | worked through on the phone, with the exceptions below. Per-step detail is in the run logs. |
+| 307, 318, 320, 333 | | cannot run on the phone (phone limits) |
+| 326 | | **never run: crashes Henge** |
+| 329, 357, 358 | | failed; cause not proven |
+| 375 | | cannot run on the phone |
+| 378 | | patched by hand |
+| 383 | | not verified |
+| 386 | | one sub-test FAIL |
+| 389, 390 | | downloads missing |
+| 401 to 410 | | see the run logs |
+| 411 | | ok |
+| 412 | wineserver pack | done by hand with `ws-pack.py` (4.11) |
+| 413 to 419 | | ok |
+| 422 | LuaJIT | failed (allowed to fail); source missing |
+| 424 | | phone limit: C++ exceptions (4.12) |
+| 425, 427 | | ok |
+| 426 | DXGI DLL | failed (allowed to fail): a Python script in the step starts `arm64ec-w64-mingw32-clang` itself, and that name is a `#!` script (4.9, 4.10) |
+| 428 | D3D11 DLL | failed (allowed to fail) while compiling its 138 files; cause not yet read from `build/bcd-build.log` |
+| 429 | D3D9 x64 DLL check | **passes** with the windres helper (4.10), temp-file check included |
+| 430 | fault report check | failed: it lists the files that name the report and finds the driver's own `tools/*.henge.sh` copy. The driver should remove its copies after a step. |
+| 431 to 433 | | not run yet |
+| 434 to 441 | FEX for iOS (438 is the build) | not started |
+| 442 onward | the rest | not started |
 
 Run logs are in `Shared` as `bcd-*-run.txt` and `mesa-*-run.txt`.
 
@@ -321,8 +404,8 @@ Run logs are in `Shared` as `bcd-*-run.txt` and `mesa-*-run.txt`.
 
 ## 8. What comes next
 
-1. Run checks 267 to 269 when the user says so:
-   `--from 267 --to 269` with the command in section 3.
+1. Make the driver remove its `.henge.sh` copies after each step, rerun from
+   430, look at 426 and 428, then the FEX steps 434 to 440.
 2. Step 271, KosmicKrisp. The stock script needs things the phone does not
    have yet:
    - LLVM 21 or 22 **with its cmake files** (`T/opt/llvm` has none),
