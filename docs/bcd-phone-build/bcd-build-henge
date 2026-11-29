@@ -62,6 +62,18 @@ _rb, _rt = pathlib.Path.read_bytes, pathlib.Path.read_text
 pathlib.Path.read_bytes = lambda self: _rb(pathlib.Path(_map(self)))
 pathlib.Path.read_text = lambda self, *a, **k: _rt(pathlib.Path(_map(self)), *a, **k)
 """
+# Both Henge shells also stop a 'set -e' script, silently with status 1, when a loop, 'if', group or function ENDS in a
+# 'CHECK && fail "..."' line whose CHECK is false (the good case). The copy adds '|| true' to such lines; this is only done
+# when fail/die is defined in the script and exits, so a real failure still stops the script exactly as before.
+def _andfail(b):
+    if not re.search('^[ ]*(?:fail|die)[(][)][ ]*[{][^}]*exit', b, re.M): return b, 0
+    out, n = [], 0
+    for l in b.split(chr(10)):
+        s = l.strip()
+        if (' && fail ' in s or ' && die ' in s) and ' || ' not in s and not s.startswith(('#', 'if ', 'elif ', 'while ', 'until ')) and not s.endswith((chr(92), '|', '&', '{', 'then', 'do', '(')):
+            l = l.rstrip() + ' || true'; n += 1
+        out.append(l)
+    return chr(10).join(out), n
 NEXT_SHELL_HOOK = """# bcd-build, Henge only: subprocess runs of plain 'bash'/'sh' use the fixed shell in $HENGE_TOOLS/bin-next, plain 'make' uses
 # GNU make from there (Henge's built-in make wins over PATH and can't read FFmpeg's makefiles), and a
 # '#!' script file (Henge's spawn cannot start one) runs through the program its first line names. Nothing else changes.
@@ -88,6 +100,18 @@ import re as _re
 _FOR = _re.compile('for [(][(] *(?P<v>[A-Za-z_][A-Za-z_0-9]*) *= *(?P<a>[^;]+?) *; *(?P=v) *< *(?P<b>[^;]+?) *; *(?P=v) *(?:[+][+]|[+]= *(?P<s>[0-9]+)) *[)][)]')
 _FORSUB = lambda m: 'for ' + m.group('v') + ' in $(awk -v a=$((' + m.group('a') + ')) -v b=$((' + m.group('b') + ')) -v s=' + (m.group('s') or '1') + " 'BEGIN { for (i = a; i < b; i += s) print i }')"
 _WRES = _re.compile('^([ ]*)WINDRES="([$]MINGW/[A-Za-z0-9_.-]+)-windres"[ ]*$', _re.M)
+# Both Henge shells also stop a 'set -e' script, silently with status 1, when a loop, 'if', group or function ENDS in a
+# 'CHECK && fail "..."' line whose CHECK is false (the good case). The copy adds '|| true' to such lines; this is only done
+# when fail/die is defined in the script and exits, so a real failure still stops the script exactly as before.
+def _andfail(b):
+    if not _re.search('^[ ]*(?:fail|die)[(][)][ ]*[{][^}]*exit', b, _re.M): return b, 0
+    out, n = [], 0
+    for l in b.split(chr(10)):
+        s = l.strip()
+        if (' && fail ' in s or ' && die ' in s) and ' || ' not in s and not s.startswith(('#', 'if ', 'elif ', 'while ', 'until ')) and not s.endswith((chr(92), '|', '&', '{', 'then', 'do', '(')):
+            l = l.rstrip() + ' || true'; n += 1
+        out.append(l)
+    return chr(10).join(out), n
 def _forfix(x, cwd):
     try: p = os.fspath(x)
     except TypeError: return x
@@ -100,11 +124,12 @@ def _forfix(x, cwd):
     w = 0
     _wh = os.environ.get('HENGE_WINDRES_HELPER')
     if _wh and os.path.exists(_wh): nb, w = _WRES.subn(lambda m: m.group(1) + 'WINDRES=henge_windres; henge_windres() { "' + os.path.join(os.path.dirname(os.path.dirname(_SH)), 'bin', 'python3') + '" -I "' + _wh + '" "' + m.group(2) + '-windres" "' + m.group(2) + '-clang" "$@"; }', nb)
-    if not n and not w: return x
+    nb, af = _andfail(nb)
+    if not n and not w and not af: return x
     try:
         with open(f[:-3] + '.henge.sh', 'w') as fh: fh.write(nb)
     except OSError: return x
-    sys.stderr.write('note: in Henge ' + p + ' runs from ' + os.path.basename(p)[:-3] + '.henge.sh (' + str(n) + ' "for ((" loops rewritten; neither shell has them' + ('; windres goes through henge-windres.py, a tool cannot start the compiler itself here' if w else '') + ')\\n')
+    sys.stderr.write('note: in Henge ' + p + ' runs from ' + os.path.basename(p)[:-3] + '.henge.sh (' + str(n) + ' "for ((" loops rewritten; neither shell has them' + ('; ' + str(af) + ' "&& fail" lines got "|| true"' if af else '') + ('; windres goes through henge-windres.py, a tool cannot start the compiler itself here' if w else '') + ')\\n')
     return p[:-3] + '.henge.sh'
 def _init(self, args, *a, **k):
     if isinstance(args, (list, tuple)) and args and not k.get('shell') and isinstance(args[0], (str, os.PathLike)):
@@ -812,10 +837,17 @@ def run_step(s, ctx, st, work, log, dry):
             _wre = r'^([ \t]*)WINDRES="(\$MINGW/[\w.-]+?)-windres"[ \t]*$'
             _wh = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'henge-windres.py')
             _wres = len(re.findall(_wre, _body, re.M)) if os.path.exists(_wh) else 0
-            if not _shiftbug and not _dropped and not _forn and not _wres: continue
+            _afn = _andfail(_body)[1]  # see _andfail: a 'CHECK && fail' line that ends a loop stops both Henge shells
+            # Both Henge shells hand every plain variable on to the programs they start, so a script's own CC=<cross compiler>
+            # reaches a host check that asks for os.environ CC (real bash keeps it private). The copy gives the check the host's.
+            _hre = r'^([ \t]*)(python3 "\$R/tests/host/)'
+            _hcc = len(re.findall(_hre, _body, re.M)) if re.search(r'^[ \t]*CC=', _body, re.M) else 0
+            if not _shiftbug and not _dropped and not _forn and not _wres and not _afn and not _hcc: continue
             if _dropped: _body = '\n'.join(_clean)
             if _wres: _body = re.sub(_wre, lambda m: '%sWINDRES=henge_windres; henge_windres() { "%s" -I "%s" "%s-windres" "%s-clang" "$@"; }' % (m.group(1), os.path.join(HENGE, 'bin', 'python3'), _wh, m.group(2), m.group(2)), _body, flags=re.M)
             if _forn: _body = re.sub(_forre, lambda m: 'for ' + m.group('v') + ' in $(awk -v a=$((' + m.group('a') + ')) -v b=$((' + m.group('b') + ')) -v s=' + (m.group('s') or '1') + " 'BEGIN { for (i = a; i < b; i += s) print i }')", _body)
+            if _afn: _body = _andfail(_body)[0]
+            if _hcc: _body = re.sub(_hre, lambda m: '%sCC="%s" CXX="%s" %s' % (m.group(1), os.environ.get('CC', 'cc'), os.environ.get('CXX', 'c++'), m.group(2)), _body, flags=re.M)
             _gen = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gen_gnutls_symtab.py')
             _b = _body
             if os.path.exists(_gen):
@@ -840,6 +872,13 @@ def run_step(s, ctx, st, work, log, dry):
     for line in iter(p.stdout.readline, b''):
         l = line.decode('utf-8', 'replace').rstrip('\n'); log.say(l); tail = (tail + [l])[-40:]
     code = p.wait()
+    # In Henge: the NAME.henge.sh copies made for this step are removed once it ends, so that a later check that reads
+    # tools/ does not count them as files of the project. HENGE_KEEP_COPIES=1 keeps them (to look at one after a failure).
+    if HENGE and os.environ.get('HENGE_KEEP_COPIES') != '1':
+        for _pat in ('*.henge.sh', 'tools/*.henge.sh', 'tools/*/*.henge.sh', 'scripts/*.henge.sh', 'tests/*.henge.sh', 'tests/*/*.henge.sh'):
+            for _f in glob.glob(os.path.join(work, _pat)):
+                try: os.remove(_f)
+                except OSError: pass
     mark = env.get('HENGE_SWIFT_RAN_MARK')
     if mark and os.path.exists(mark):
         progs = sorted(set(os.path.basename(l.strip()) for l in open(mark) if l.strip()))

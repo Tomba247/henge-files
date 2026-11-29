@@ -306,8 +306,18 @@ makes (`*.henge.sh`), turns a line `WINDRES="$MINGW/<target>-windres"` into a
 shell function that calls the helper. `HENGE_WINDRES_SH` picks a different
 shell for the wrapper script. `HENGE_PLAIN_SCRIPTS=1` turns all rewriting off.
 Tested by hand for arm64ec and i686, and in the real build: step 429 passes
-with it. Step 426 still fails for a related reason: a Python script in the
-step starts the `#!` clang name itself.
+with it.
+
+Step 426 failed for a different reason, now fixed. Both Henge shells hand
+**every** plain variable to the programs they start, as if it had been
+exported (real bash keeps them private). The step script sets
+`CC="$MINGW/arm64ec-w64-mingw32-clang"` for itself, then runs
+`python3 "$R/tests/host/check-x64-graphics-entry.py"`, which reads `CC` from
+its environment to build a small check for the phone itself. It got the
+Windows cross compiler, a `#!` script Python cannot start. In its script
+copies `bcd-build` now puts `CC="<host cc>" CXX="<host c++>"` in front of such
+`python3 "$R/tests/host/...` lines when the script sets `CC=` itself. A
+`VAR=x command` prefix works properly in both shells.
 
 ### 4.11 `ar` is a stand-in: `ws-pack.py`, `archeck.py`
 
@@ -338,6 +348,13 @@ returns 127 when the code area is full.
   in its script copies.
 - Empty arrays and `<(...)` are broken in both shells. `set -e` is unreliable.
 - `getconf` does not exist: pass `JOBS=1`.
+- Every plain variable is handed to started programs as if exported (4.10).
+  Use a `VAR=x command` prefix to give a program a different value.
+- With `set -e`, a last line of the form `A && fail ...` ends the script
+  silently when `A` is false. `bcd-build` adds `|| true` to such
+  `&& fail` / `&& die` lines in its script copies.
+- `head -c`, `tail -c` and `wc -c` give wrong results; byte counts printed by
+  step scripts cannot be trusted.
 
 - No `cd -` (no OLDPWD). Always use full paths.
 - `head -c`, `tail -c`, `wc -c` give wrong answers. Use python for sizes.
@@ -390,10 +407,10 @@ returns 127 when the code area is full.
 | 422 | LuaJIT | failed (allowed to fail); source missing |
 | 424 | | phone limit: C++ exceptions (4.12) |
 | 425, 427 | | ok |
-| 426 | DXGI DLL | failed (allowed to fail): a Python script in the step starts `arm64ec-w64-mingw32-clang` itself, and that name is a `#!` script (4.9, 4.10) |
-| 428 | D3D11 DLL | failed (allowed to fail) while compiling its 138 files; cause not yet read from `build/bcd-build.log` |
+| 426 | DXGI DLL | **passes** after the `CC` fix (4.10). It warns that the source build does not reproduce upstream's `dxgi.dll` exactly; the byte count it prints is wrong (`wc -c`, section 5) |
+| 428 | D3D11 DLL | not yet proven. Same `CC` cause as 426. The rerun after the fix stopped in the first second only because Henge's code region was full and `llvm-readobj` could not load. Rerun after a Henge restart |
 | 429 | D3D9 x64 DLL check | **passes** with the windres helper (4.10), temp-file check included |
-| 430 | fault report check | failed: it lists the files that name the report and finds the driver's own `tools/*.henge.sh` copy. The driver should remove its copies after a step. |
+| 430 | fault report check | failed before: it found the driver's own `tools/*.henge.sh` copy. The driver now removes its copies after each step (`HENGE_KEEP_COPIES=1` keeps them). Not rerun yet |
 | 431 to 433 | | not run yet |
 | 434 to 441 | FEX for iOS (438 is the build) | not started |
 | 442 onward | the rest | not started |
@@ -404,8 +421,8 @@ Run logs are in `Shared` as `bcd-*-run.txt` and `mesa-*-run.txt`.
 
 ## 8. What comes next
 
-1. Make the driver remove its `.henge.sh` copies after each step, rerun from
-   430, look at 426 and 428, then the FEX steps 434 to 440.
+1. Restart Henge (code region full), rerun 428, then 430 to 433, then the FEX
+   steps 434 to 440.
 2. Step 271, KosmicKrisp. The stock script needs things the phone does not
    have yet:
    - LLVM 21 or 22 **with its cmake files** (`T/opt/llvm` has none),
