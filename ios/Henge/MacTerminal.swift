@@ -766,7 +766,7 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
             c.background.backgroundColor = UIColor(white: 0.07, alpha: 1)
             c.background.strokeColor = UIColor(white: 1, alpha: 0.28)
             c.background.strokeWidth = 1
-            c.background.cornerRadius = 10
+            c.background.cornerRadius = 0
             c.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 9, bottom: 6, trailing: 9)
             return UIButton(configuration: c, primaryAction: UIAction { _ in act() })
         }
@@ -774,12 +774,18 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         ctrlButton = c
         let look = UIPasteControl.Configuration()
         look.displayMode = .labelOnly
-        look.cornerStyle = .medium
+        look.cornerStyle = .fixed
+        look.cornerRadius = 0
         look.baseBackgroundColor = TerminalLook.accent
         look.baseForegroundColor = .black
         let pasteKey = UIPasteControl(configuration: look)
         pasteKey.target = self
+        // Next to tab, where the thumb already is.
+        let hide = key("") { [weak self] in _ = self?.resignFirstResponder() }
+        hide.configuration?.image = UIImage(systemName: "keyboard.chevron.compact.down")
+        hide.accessibilityLabel = "Hide keyboard"
         for k in [pasteKey, key("esc") { [weak self] in self?.session.send("\u{1b}") }, key("tab") { [weak self] in self?.session.send("\t") },
+                  hide, key("return") { [weak self] in self?.session.send("\r") }, key("/resume"){ [weak self] in self?.session.send("/resume\r") },
                   key("⇧tab") { [weak self] in self?.session.send("\u{1b}[Z") }, c,
                   key("↑") { [weak self] in self?.arrow("A") }, key("↓") { [weak self] in self?.arrow("B") },
                   key("←") { [weak self] in self?.arrow("D") }, key("→") { [weak self] in self?.arrow("C") },
@@ -792,16 +798,8 @@ final class TerminalUIView: UIView, UIKeyInput, UITextInputTraits, UIEditMenuInt
         row.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(row)
         bar.addSubview(scroll)
-        // Always in reach, beside the row.
-        let hide = key("") { [weak self] in _ = self?.resignFirstResponder() }
-        hide.configuration?.image = UIImage(systemName: "keyboard.chevron.compact.down")
-        hide.accessibilityLabel = "Hide keyboard"
-        hide.translatesAutoresizingMaskIntoConstraints = false
-        bar.addSubview(hide)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: hide.leadingAnchor, constant: -6),
-            hide.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -8), hide.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            hide.widthAnchor.constraint(equalToConstant: 52),
+            scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: bar.topAnchor), scroll.bottomAnchor.constraint(equalTo: bar.bottomAnchor),
             row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8),
             row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
@@ -838,37 +836,121 @@ struct MacTerminalView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
-    private func glyph(_ name: String) -> some View {
-        Image(systemName: name).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white).frame(width: 36, height: 36)
-            .background(Color(white: 0.07), in: Circle()).overlay(Circle().strokeBorder(.white.opacity(0.28), lineWidth: 1))
+    @State private var jitReady = JITBootstrap.ready
+    /// The keyboard brings the same keys with it: one row at a time.
+    @State private var keyboardUp = false
+
+    /// A Mac window's red / yellow / green buttons: close (hide), keyboard, copy everything.
+    private func light(_ r: Double, _ g: Double, _ b: Double, _ label: String, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Circle().fill(Color(red: r, green: g, blue: b)).frame(width: 13, height: 13)
+                .overlay(Circle().strokeBorder(.black.opacity(0.25), lineWidth: 0.5))
+                .frame(width: 26, height: 30).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+    }
+
+    /// A square toolbar button, the way Terminal's toolbar has them.
+    private func tool(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 12, weight: .medium)).foregroundStyle(Color(white: 0.85))
+            .frame(width: 30, height: 24)
+            .background(Color(white: 0.30), in: Rectangle())
+            .overlay(Rectangle().strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+    }
+
+    private var toggleKeyboard: () -> Void {
+        { if let v = session.view { _ = v.isFirstResponder ? v.resignFirstResponder() : v.becomeFirstResponder() } }
+    }
+
+    /// A key below the terminal: an arrow (sent the way the program asked for), or plain text.
+    private func pad(_ name: String, _ text: String = "", arrow: String? = nil, wide: Bool = false) -> some View {
+        Button {
+            if let a = arrow { session.send(session.read { $0.appCursor } ? "\u{1b}O\(a)" : "\u{1b}[\(a)") }
+            else { session.send(text) }
+        } label: {
+            Group {
+                if name == "esc" || name == "tab" || name == "return" || name.hasPrefix("/") { Text(name).font(.system(size: 16, weight: .medium)) }
+                else { Image(systemName: name).font(.system(size: 16, weight: .medium)) }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 9).frame(minWidth: wide ? 56 : 38).frame(height: 34)
+            .background(Color(white: 0.07), in: Rectangle())
+            .overlay(Rectangle().strokeBorder(.white.opacity(0.28), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Button { dismiss() } label: { glyph("chevron.down") }.accessibilityLabel("Hide")
-                HStack(spacing: 8) {
-                    Circle().fill(session.status.isEmpty ? Color(red: 0.19, green: 1, blue: 0.59) : Color(TerminalLook.accent)).frame(width: 8, height: 8)
-                    Text(!session.said.isEmpty ? session.said : session.status.isEmpty ? app.name : session.status)
-                        .font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundStyle(.white).lineLimit(2).minimumScaleFactor(0.8)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 2)
-                // The system's: iOS refuses an app that reads what another copied by itself.
-                PasteButton(payloadType: String.self) { got in
-                    DispatchQueue.main.async { if let t = got.first { session.paste(t) } else { session.note("Nothing to paste") } }
-                }
-                .labelStyle(.titleOnly).buttonBorderShape(.capsule).controlSize(.small).tint(Color(TerminalLook.accent))
-                Button { session.copy(session.read { $0.allText }) } label: { glyph("doc.on.doc") }
-                    .accessibilityLabel("Copy everything")
-                Button { if let v = session.view { _ = v.isFirstResponder ? v.resignFirstResponder() : v.becomeFirstResponder() } } label: { glyph("keyboard") }.accessibilityLabel("Keyboard")
+            // The title bar of a macOS Terminal window.
+            HStack(spacing: 0) {
+                    light(1.0, 0.37, 0.34, "Hide") { dismiss() }
+                    light(1.0, 0.74, 0.18, "Keyboard", toggleKeyboard)
+                    light(0.16, 0.79, 0.25, "Copy everything") { session.copy(session.read { $0.allText }) }
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal").font(.system(size: 11, weight: .regular)).foregroundStyle(Color(white: 0.6))
+                        Text(!session.status.isEmpty ? session.status
+                             : "\((app.executable as NSString).lastPathComponent) — zsh — \(session.read { "\($0.cols)×\($0.rows)" })")
+                            .font(.system(size: 13, weight: .medium, design: .monospaced)).foregroundStyle(Color(white: 0.82))
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                    }
+                    .frame(maxWidth: .infinity).padding(.horizontal, 6)
+                    HStack(spacing: 6) {
+                        Text(jitReady ? "JIT ON" : "JIT OFF")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(jitReady ? Color(red: 0.19, green: 1, blue: 0.59) : Color(red: 1, green: 0.48, blue: 0.44))
+                            .padding(.horizontal, 6).frame(height: 24)
+                            .overlay(Rectangle().strokeBorder((jitReady ? Color(red: 0.19, green: 1, blue: 0.59) : Color(red: 1, green: 0.48, blue: 0.44)).opacity(0.6), lineWidth: 1))
+                        // The system's: iOS refuses an app that reads what another copied by itself.
+                        PasteButton(payloadType: String.self) { got in
+                            DispatchQueue.main.async { if let t = got.first { session.paste(t) } else { session.note("Nothing to paste") } }
+                        }
+                        .labelStyle(.iconOnly).buttonBorderShape(.roundedRectangle(radius: 0)).controlSize(.small).tint(Color(white: 0.30))
+                    }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8).background(Color.black)
-            LinearGradient(colors: [Color(TerminalLook.accent), Color(TerminalLook.accent).opacity(0.15)], startPoint: .leading, endPoint: .trailing).frame(height: 1)
+            .padding(.horizontal, 10).frame(height: 38)
+            .background(LinearGradient(colors: [Color(white: 0.235), Color(white: 0.17)], startPoint: .top, endPoint: .bottom))
+            Rectangle().fill(Color.black.opacity(0.9)).frame(height: 1)
+            if !session.said.isEmpty {
+                Text(session.said).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color(white: 0.75))
+                    .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 4).background(Color(white: 0.10))
+            }
             TerminalRepresentable()
+            // Answer Claude's questions without the keyboard: arrows pick, return accepts.
+            if !keyboardUp {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        pad("esc", "\u{1b}")
+                        pad("tab", "\t")
+                        Button(action: toggleKeyboard) {
+                            Image(systemName: "keyboard").font(.system(size: 16, weight: .medium)).foregroundStyle(.white)
+                                .frame(width: 44, height: 34).background(Color(white: 0.07), in: Rectangle())
+                                .overlay(Rectangle().strokeBorder(.white.opacity(0.28), lineWidth: 1)).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Keyboard")
+                        pad("return", "\r", wide: true)
+                        pad("/resume", "/resume\r")
+                        pad("arrow.left", arrow: "D")
+                        pad("arrow.up", arrow: "A")
+                        pad("arrow.down", arrow: "B")
+                        pad("arrow.right", arrow: "C")
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 8)
+                }
+                .background(Color.black)
+            }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
         .background(Color.black).preferredColorScheme(.dark)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        .task {
+            while !Task.isCancelled { jitReady = JITBootstrap.ready; try? await Task.sleep(nanoseconds: 1_000_000_000) }
+        }
         .task {
             // Once the view knows its size, so the program starts at it.
             try? await Task.sleep(nanoseconds: 400_000_000)

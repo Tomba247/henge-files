@@ -92,7 +92,7 @@
    "audio"
   ],
   "UIApplicationSupportsIndirectInputEvents": true,
-  "CFBundleVersion": "101.168",
+  "CFBundleVersion": "101.178",
   "LSApplicationCategoryType": "public.app-category.games",
   "UIApplicationSceneManifest": {
    "UIApplicationSupportsMultipleScenes": false,

@@ -81,10 +81,10 @@ struct SessionView: View {
                         }
                     }
                     .frame(width: layout.screen.width, height: layout.screen.height)
-                    .clipShape(RoundedRectangle(cornerRadius: layout.fillsPhone ? 0 : 15, style: .continuous))
+                    .clipShape(Rectangle())
                     .overlay {
                         if !layout.fillsPhone {
-                            RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                            Rectangle().stroke(Color.white.opacity(0.16), lineWidth: 0.5)
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
@@ -109,7 +109,7 @@ struct SessionView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
+                            .deskGlass(in: Rectangle())
                             .position(x: full.width / 2, y: insets.top + 40)
                             .transition(.opacity)
                             .allowsHitTesting(false)
@@ -119,7 +119,7 @@ struct SessionView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
+                            .deskGlass(in: Rectangle())
                             .position(x: full.width / 2, y: insets.top + 40)
                             .transition(.opacity)
                             .allowsHitTesting(false)
@@ -129,7 +129,7 @@ struct SessionView: View {
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
+                            .deskGlass(in: Rectangle())
                             .position(x: full.width / 2, y: insets.top + 40)
                             .transition(.opacity)
                             .allowsHitTesting(false)
@@ -141,7 +141,7 @@ struct SessionView: View {
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: min(full.width - 40, 520))
                             .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .deskGlass(in: Rectangle())
                             .position(x: full.width / 2, y: insets.top + 56)
                             .transition(.opacity)
                             .allowsHitTesting(false)
@@ -341,8 +341,8 @@ struct SessionView: View {
             }
             .padding(.horizontal, 22)
             .frame(width: layout.pad.width, height: 54)
-            .background(Desk.card, in: Capsule())
-            .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
+            .background(Desk.card, in: Rectangle())
+            .overlay(Rectangle().stroke(Desk.hairline, lineWidth: 0.5))
             .position(x: layout.pad.midX, y: layout.toolsY + 27)
             .transition(.opacity)
         }
@@ -375,8 +375,8 @@ struct SessionView: View {
             .frame(height: compact ? 50 : 70)
         }
         .background(Desk.card)
-        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
+        .clipShape(Rectangle())
+        .overlay(Rectangle().stroke(Desk.hairline, lineWidth: 0.5))
         .frame(width: layout.pad.width, height: layout.pad.height)
         .position(x: layout.pad.midX, y: layout.pad.midY)
     }
@@ -392,7 +392,7 @@ struct SessionView: View {
             if let text = texts.first { Sharing.paste(text) }
         }
         .labelStyle(.iconOnly)
-        .buttonBorderShape(.circle)
+        .buttonBorderShape(.roundedRectangle(radius: 0))
         .tint(Desk.raised)
     }
 
@@ -408,7 +408,7 @@ struct SessionView: View {
 
     /// What is left of the pill when it is tucked: a short bar at the top edge, brought back by a tap or a pull down.
     private var pillHandle: some View {
-        Capsule().fill(Color.white.opacity(0.75))
+        Rectangle().fill(Color.white.opacity(0.75))
             .frame(width: 44, height: 5)
             .shadow(color: .black.opacity(0.5), radius: 2)
             .frame(width: 120, height: 22)
@@ -465,7 +465,7 @@ struct SessionView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 50)
-        .deskGlass(in: Capsule())
+        .deskGlass(in: Rectangle())
         // Over the Mac's menu bar (on its side, no room beside the screen) the pill tucks away to a handle when idle.
         let overMac = layout.barY == nil && landscape && !typing
         if controlsHidden {
@@ -494,14 +494,14 @@ struct SessionView: View {
         return ZStack(alignment: .topLeading) {
             Color.black
             if let map { Image(uiImage: map).resizable() }
-            RoundedRectangle(cornerRadius: 3).stroke(Color.white, lineWidth: 1.5)
+            Rectangle().stroke(Color.white, lineWidth: 1.5)
                 .frame(width: viewW, height: viewH)
                 .offset(x: left, y: top)
         }
         .frame(width: width, height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .clipShape(Rectangle())
         .padding(3)
-        .deskGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .deskGlass(in: Rectangle())
         .position(x: layout.touch.width - width / 2 - 15, y: layout.insets.top + height / 2 + 20)
         .allowsHitTesting(false)
     }
@@ -543,7 +543,7 @@ struct SessionView: View {
         }
         .padding(18)
         .frame(width: min(layout.touch.width, 390) - 32, alignment: .leading)
-        .background(Desk.raised, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(Desk.raised, in: Rectangle())
         .position(x: (layout.fillsPhone ? layout.touch.midX : layout.pad.midX), y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
     }
 

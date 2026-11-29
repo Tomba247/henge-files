@@ -3,6 +3,7 @@
    coding program's commands; no job control. Other names (grep, sed, make) are devtools.py's, beside it. */
 #include <ctype.h>
 #include <dirent.h>
+#include <sys/utsname.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -21,7 +22,47 @@
 #include <ftw.h>
 
 #include <crt_externs.h>
-#define environ (*_NSGetEnviron())
+/* The shell's variables are its own list, given to each program it starts. Henge's setenv keeps every value a name ever
+   had, and a configure script sets names hundreds of thousands of times. */
+static char **venv;
+static int venvn, venvcap;
+static char **sh_env(void) {
+    if (!venv) {
+        char **e = *_NSGetEnviron();
+        while (e && e[venvn]) venvn++;
+        venvcap = venvn + 64;
+        venv = calloc(venvcap + 1, sizeof *venv);
+        for (int i = 0; i < venvn; i++) venv[i] = strdup(e[i]);
+    }
+    return venv;
+}
+static int vfind(const char *name) {
+    size_t k = strlen(name);
+    char **e = sh_env();
+    for (int i = 0; i < venvn; i++) if (!strncmp(e[i], name, k) && e[i][k] == '=') return i;
+    return -1;
+}
+static char *sh_getenv(const char *name) { int i = vfind(name); return i < 0 ? NULL : venv[i] + strlen(name) + 1; }
+static int sh_setenv(const char *name, const char *val, int over) {
+    if (!name || !*name || strchr(name, '=')) { errno = EINVAL; return -1; }
+    int i = vfind(name);
+    if (i >= 0 && !over) return 0;
+    char *s;
+    if (asprintf(&s, "%s=%s", name, val ? val : "") < 0) return -1;
+    if (i >= 0) { free(venv[i]); venv[i] = s; return 0; }
+    if (venvn == venvcap) { venvcap *= 2; venv = realloc(venv, (venvcap + 1) * sizeof *venv); }
+    venv[venvn++] = s, venv[venvn] = NULL;
+    return 0;
+}
+static int sh_unsetenv(const char *name) {
+    int i = vfind(name);
+    if (i >= 0) { free(venv[i]); venv[i] = venv[--venvn], venv[venvn] = NULL; }
+    return 0;
+}
+#define environ (sh_env())
+#define getenv sh_getenv
+#define setenv sh_setenv
+#define unsetenv sh_unsetenv
 typedef struct { int in, out, err; int x[10]; } Io; /* x[3..9]: fd+1 a command gets as that number, -1 closed, 0 the shell's own */
 static int last, e_flag, x_flag, quitting, loop_go, qerr, cur_err = 2; /* loop_go: 1 break, 2 continue, 3 return */
 static char **pos;
@@ -158,6 +199,7 @@ static Toks lex(const char *p) {
             const char *q = p + (isdigit((unsigned char)*p) ? 1 : 0);
             size_t len = 0;
             if ((*q == '>' || *q == '<') && q[1] == '&' && (isdigit((unsigned char)q[2]) || q[2] == '-') && !isdigit((unsigned char)q[3])) len = (size_t)(q - p) + 3;
+            else if ((*q == '>' || *q == '<') && q[1] == '&') len = (size_t)(q - p) + 2; /* >&$fd: target is the next word */
             else if (q > p && *q == '>' && (q[1] == '>' || q[1] == '|')) len = 3;
             else if (q > p && (*q == '>' || (*q == '<' && q[1] != '<'))) len = 2;
             if (len) { add_tok(&t, strndup(p, len), 1); p += len; continue; }
@@ -261,12 +303,23 @@ static void lit(Ex *x, char c, int quoted) {
 }
 static void value(Words *w, Ex *x, const char *s, int quoted, int split) {
     if (quoted) x->any = 1;
+    const char *ifs = getenv("IFS");
+    if (!ifs) ifs = " \t\n";
+    int after_ws = 0;
     for (; s && *s; s++) {
-        if (!quoted && split && strchr(" \t\n", *s)) { flush(w, x); continue; }
+        if (!quoted && split && *ifs && strchr(ifs, *s)) {
+            if (strchr(" \t\n", *s)) { if (x->any) after_ws = 1; flush(w, x); continue; }
+            if (!after_ws) x->any = 1; /* a non-space separator ends a field, even an empty one */
+            after_ws = 0;
+            flush(w, x);
+            continue;
+        }
+        after_ws = 0;
         lit(x, *s, quoted);
     }
 }
 static char *expand1(const char *p);
+static void expand(const char *p, Words *w, int split);
 static char *expand_pattern(const char *p);
 /* $(( )) */
 static const char *ap;
@@ -402,7 +455,7 @@ static const char *dollar(const char *p, Words *w, Ex *x, int quoted, int split)
     }
     if ((!strcmp(name, "@") || !strcmp(name, "*")) && !length && (!kind || (kind == '+' && npos > 1))) {
         for (int i = 1; i < npos; i++) {
-            if (i > 1) { if (quoted && name[0] == '*') lit(x, ' ', 1); else flush(w, x); }
+            if (i > 1) { if (quoted && name[0] == '*') lit(x, ' ', 1); else { if (!split) x->magic = 0; flush(w, x); } }
             value(w, x, pos[i], quoted || kind, split && !kind);
         }
         free(alt);
@@ -420,7 +473,7 @@ static const char *dollar(const char *p, Words *w, Ex *x, int quoted, int split)
             int from = 0, many = el.n;
             if (kind == ':' && alt) { char *two = strchr(alt, ':'); if (two) { *two++ = 0; many = (int)arith_text(two); } from = (int)arith_text(alt); if (from < 0) from = el.n + from; }
             for (int i = from; i < el.n && many > 0; i++, many--, n++) {
-                if (n) { if (quoted && *sub == '*') lit(x, ' ', 1); else flush(w, x); }
+                if (n) { if (quoted && *sub == '*') lit(x, ' ', 1); else { if (!split) x->magic = 0; flush(w, x); } }
                 value(w, x, el.v[i], quoted, split);
             }
             if (!n && kind == '-') { char *d = expand1(alt); value(w, x, d, quoted, split); }
@@ -434,6 +487,14 @@ static const char *dollar(const char *p, Words *w, Ex *x, int quoted, int split)
     const char *v = !strcmp(name, "@") || !strcmp(name, "*") ? (npos > 1 ? pos[1] : NULL) : arr;
     if (length) { char t[32]; snprintf(t, sizeof t, "%zu", !strcmp(name, "@") || !strcmp(name, "*") ? (size_t)(npos > 0 ? npos - 1 : 0) : strlen(v ? v : "")); value(w, x, t, quoted, split); free(alt); return p; }
     int set = v && (*v || !colon);
+    /* unquoted ${x+word} / ${x-word}: the word can give many words, e.g. ${1+"$@"} (configure re-runs itself this way) */
+    if (!quoted && alt && (strstr(alt, "\"$@\"") || strstr(alt, "\"${@}\"")) && ((kind == '+' && set) || (kind == '-' && !set))) {
+        Words t = {0};
+        expand(alt, &t, split);
+        for (int i = 0; i < t.n; i++) { if (i) flush(w, x); value(w, x, t.v[i], 1, 0); x->any = 1; free(t.v[i]); }
+        free(t.v); free(alt);
+        return p;
+    }
     if (kind == '-' || kind == '=') {
         if (!set) { v = expand1(alt); if (kind == '=') setenv(name, v, 1); }
     } else if (kind == '+') v = set ? expand1(alt) : "";
@@ -476,6 +537,22 @@ static const char *dollar(const char *p, Words *w, Ex *x, int quoted, int split)
     free(alt);
     return p;
 }
+/* `cmd`: inside it a backslash only escapes ` $ and \\ (and " when quoted) */
+static const char *backtick(const char *p, Words *w, Ex *x, int quoted, int split) {
+    Buf c = {0};
+    put(&c, "", 0);
+    const char *q = p + 1;
+    for (; *q && *q != '`'; q++) {
+        if (*q == '\\' && q[1] && (strchr("`$\\", q[1]) || (quoted && q[1] == '"'))) q++;
+        putc1(&c, *q);
+    }
+    if (!*q) { free(c.p); return p; }
+    Buf b = {0};
+    capture(c.p, &b);
+    value(w, x, b.p ? b.p : "", quoted, split);
+    free(c.p), free(b.p);
+    return q + 1;
+}
 static void expand(const char *p, Words *w, int split) {
     Ex x = {0};
     if (*p == '~' && (!p[1] || p[1] == '/')) { value(w, &x, getenv("HOME"), 1, 0); p++; }
@@ -489,21 +566,13 @@ static void expand(const char *p, Words *w, int split) {
             for (p++; *p && *p != '"';) {
                 if (*p == '\\' && p[1] && strchr("\"\\$`\n", p[1])) { if (p[1] != '\n') lit(&x, p[1], 1); p += 2; }
                 else if (*p == '$') p = dollar(p + 1, w, &x, 1, 0);
+                else if (*p == '`') p = backtick(p, w, &x, 1, 0);
                 else lit(&x, *p++, 1);
             }
             if (*p) p++;
             if (bare_at) x.any = was;
         }
-        else if (*p == '`') {
-            const char *e = strchr(p + 1, '`');
-            if (!e) break;
-            char *cmd = strndup(p + 1, (size_t)(e - p - 1));
-            Buf b = {0};
-            capture(cmd, &b);
-            value(w, &x, b.p, 0, split);
-            free(cmd), free(b.p);
-            p = e + 1;
-        }
+        else if (*p == '`') { const char *n = backtick(p, w, &x, 0, split); if (n == p) break; p = n; }
         else if (*p == '$' && p[1] == '\'') {
             x.any = 1;
             for (p += 2; *p && *p != '\''; p++) {
@@ -525,7 +594,17 @@ static void expand(const char *p, Words *w, int split) {
 static char *expand1(const char *p) {
     Words w = {0};
     expand(p, &w, 0);
-    return w.n ? w.v[0] : strdup("");
+    /* $* and $@ give several words: one value joins them with spaces, as in a=$* and $(( $* )). */
+    char *r = w.n ? w.v[0] : strdup("");
+    for (int i = 1; i < w.n; i++) {
+        size_t a = strlen(r), b = strlen(w.v[i]);
+        r = realloc(r, a + b + 2);
+        r[a] = ' ';
+        memcpy(r + a + 1, w.v[i], b + 1);
+        free(w.v[i]);
+    }
+    free(w.v);
+    return r;
 }
 
 /* As a pattern for fnmatch: what is quoted stands for itself. */
@@ -555,6 +634,7 @@ static char *here_text(const char *p) {
     while (*p) {
         if (*p == '\\' && p[1] && strchr("\\$`\n", p[1])) { if (p[1] != '\n') lit(&x, p[1], 1); p += 2; }
         else if (*p == '$') p = dollar(p + 1, &w, &x, 1, 0);
+        else if (*p == '`') { const char *n = backtick(p, &w, &x, 1, 0); if (n == p) lit(&x, *p++, 1); else p = n; } /* autoconf's #define `... | $as_tr_cpp` */
         else lit(&x, *p++, 1);
     }
     return plain(x.cur.p ? x.cur.p : "");
@@ -685,6 +765,7 @@ static void ls_dir(const char *d, int all, int lng, int rec, Io io) {
 /* Functions: where each one's body is. */
 typedef struct Fn { char *name; Toks *t; int at; struct Fn *next; } Fn;
 static Fn *fns;
+static int fn_made; /* functions defined so far */
 static Fn *is_function(const char *name) { for (Fn *f = fns; f; f = f->next) if (f->t && !strcmp(f->name, name)) return f; return NULL; }
 /* A tool of the toolchain, or devtools.py for a name it answers. */
 /* A program of that name in a PATH folder before the Toolkit's bin (a script's own stub, say) wins, as in any shell. */
@@ -736,6 +817,7 @@ static int builtin(int n, char **v, Io io, int *rc) {
         put(&b, "", 0);
         for (int i = 1; i < n; i++) { if (i > 1) putc1(&b, ' '); put(&b, v[i], strlen(v[i])); }
         *rc = run_text(b.p, io);
+        free(b.p);
         return 1;
     }
     if (IS("read")) {
@@ -846,7 +928,15 @@ static int builtin(int n, char **v, Io io, int *rc) {
     }
     if (IS("[")) { *rc = test_one(n - 2, v + 1); return 1; }
     if (IS("sleep")) { usleep((useconds_t)(atof(n > 1 ? v[1] : "0") * 1e6)); return 1; }
-    if (IS("uname")) { say(io.out, has(n, v, 'm') ? "arm64\n" : "Darwin\n"); return 1; }
+    if (IS("uname")) { /* real uname(3) values; -s -n -r -v -m -p -a like macOS */
+        struct utsname u; if (uname(&u)) { strcpy(u.sysname, "Darwin"); strcpy(u.nodename, "localhost"); strcpy(u.release, "27.0.0"); strcpy(u.version, "Darwin"); strcpy(u.machine, "arm64"); }
+        if (strncmp(u.machine, "arm", 3)) strcpy(u.machine, "arm64"); /* iPhone19,7 -> arm64, as on a Mac */
+        int a = has(n, v, 'a'), fs = a || has(n, v, 's'), fn = a || has(n, v, 'n'), fr = a || has(n, v, 'r'), fv = a || has(n, v, 'v'), fm = a || has(n, v, 'm'), fp = a || has(n, v, 'p');
+        if (!(fn || fr || fv || fm || fp)) fs = 1;
+        const char *f[6]; int k = 0;
+        if (fs) f[k++] = u.sysname; if (fn) f[k++] = u.nodename; if (fr) f[k++] = u.release; if (fv) f[k++] = u.version; if (fm) f[k++] = u.machine; if (fp) f[k++] = "arm";
+        for (int i = 0; i < k; i++) say(io.out, "%s%s", i ? " " : "", f[i]);
+        say(io.out, "\n"); return 1; }
     if (IS("nproc")) { say(io.out, "2\n"); return 1; }
     if (IS("mktemp")) { *rc = mk_temp(n, v, io); return 1; }
     if (IS("basename") && n > 1) { char *b = strrchr(v[1], '/'); b = b ? b + 1 : v[1]; if (n > 2 && strlen(b) > strlen(v[2]) && !strcmp(b + strlen(b) - strlen(v[2]), v[2])) b[strlen(b) - strlen(v[2])] = 0; say(io.out, "%s\n", b); return 1; }
@@ -895,7 +985,7 @@ static int builtin(int n, char **v, Io io, int *rc) {
     }
     if (IS("cat")) {
         if (n == 1) return cat_fd(io.in, io.out), 1;
-        for (int i = 1; i < n; i++) { int fd = open(v[i], O_RDONLY); if (fd < 0) { *rc = fail(io, c, v[i]); continue; } cat_fd(fd, io.out); close(fd); }
+        for (int i = 1; i < n; i++) { if (!strcmp(v[i], "-")) { cat_fd(io.in, io.out); continue; } int fd = open(v[i], O_RDONLY); if (fd < 0) { *rc = fail(io, c, v[i]); continue; } cat_fd(fd, io.out); close(fd); }
         return 1;
     }
     if (IS("head") || IS("tail") || IS("wc")) {
@@ -924,6 +1014,14 @@ static int builtin(int n, char **v, Io io, int *rc) {
     }
     if (IS("ls")) {
         int some = 0;
+        if (has(n, v, 't')) { /* -t: newest first, like ls */
+            for (int i = 1; i < n; i++) for (int j = i + 1; j < n; j++) {
+                if (v[i][0] == '-' || v[j][0] == '-') continue;
+                struct stat a, b;
+                if (stat(v[i], &a) || stat(v[j], &b)) continue;
+                if (b.st_mtimespec.tv_sec > a.st_mtimespec.tv_sec || (b.st_mtimespec.tv_sec == a.st_mtimespec.tv_sec && b.st_mtimespec.tv_nsec > a.st_mtimespec.tv_nsec)) { char *x = v[i]; v[i] = v[j]; v[j] = x; }
+            }
+        }
         for (int i = 1; i < n; i++) {
             if (v[i][0] == '-') continue;
             some = 1;
@@ -944,6 +1042,7 @@ static int builtin(int n, char **v, Io io, int *rc) {
         while ((k = read(fd, t, sizeof t)) > 0) put(&b, t, (size_t)k);
         close(fd);
         *rc = run_text(b.p ? b.p : "", io);
+        free(b.p);
         if (loop_go == 3) loop_go = 0;
         return 1;
     }
@@ -1053,7 +1152,8 @@ static char *assign(const char *s) {
     size_t n = 0;
     while (isalnum((unsigned char)s[n]) || s[n] == '_') n++;
     char *name = strndup(s, n), *out = NULL;
-    const char *e = strchr(s, '='), *was = getenv(name);
+    const char *e = strchr(s, '=');
+    char *was = getenv(name) ? strdup(getenv(name)) : NULL; /* expanding the value may change the same name */
     int add = e[-1] == '+';
     Buf b = {0};
     put(&b, "", 0);
@@ -1067,6 +1167,7 @@ static char *assign(const char *s) {
             if (i == at) { if (add) put(&b, q + 1, k); put(&b, v, strlen(v)); } else if (*q) put(&b, q + 1, k);
             if (*q) q += k + 1;
         }
+        free(sub), free(v);
     } else if (e[1] == '(') {
         char *in = strndup(e + 2, strlen(e + 2) - 1);
         Toks t = lex(in);
@@ -1074,13 +1175,18 @@ static char *assign(const char *s) {
         for (int i = 0; i < t.n; i++) if (!t.t[i].op) expand(t.t[i].s, &w, 1);
         if (add && was && *was == 31) put(&b, was, strlen(was));
         if (!w.n && !b.n) putc1(&b, 30); /* none */
-        for (int i = 0; i < w.n; i++) { putc1(&b, 31); put(&b, w.v[i], strlen(w.v[i])); }
+        for (int i = 0; i < w.n; i++) { putc1(&b, 31); put(&b, w.v[i], strlen(w.v[i])); free(w.v[i]); }
+        free(w.v), free(in);
+        for (int i = 0; i < t.n; i++) free(t.t[i].s);
+        free(t.t);
     } else {
         char *v = expand1(e + 1);
         if (add && was) put(&b, was, strlen(was));
         put(&b, v, strlen(v));
+        free(v);
     }
     asprintf(&out, "%s=%s", name, b.p);
+    free(name), free(was), free(b.p);
     return out;
 }
 static int list(Toks *t, Io io, int go, const char *const *ends);
@@ -1122,6 +1228,22 @@ static int redirect(Toks *t, Io *io, int go, int *opened, int *nopened) { /* 1 t
         const char *q = o + (isdigit((unsigned char)*o) ? 1 : 0);
         int dup = (*q == '>' || *q == '<') && q[1] == '&' && (isdigit((unsigned char)q[2]) || q[2] == '-') && !q[3];
         int n = q > o ? *o - '0' : *q == '<' ? 0 : 1;
+        if ((*q == '>' || *q == '<') && q[1] == '&' && !q[2]) { /* >&WORD, N>&WORD, N<&WORD: WORD is expanded first */
+            t->at++;
+            if (t->at >= t->n) return -1;
+            char *p = go ? expand1(t->t[t->at].s) : NULL;
+            t->at++;
+            if (!go) return 1;
+            if (!strcmp(p, "-")) { if (n > 2) set_fd(io, n, -1); free(p); return 1; }
+            if (isdigit((unsigned char)p[0]) && !p[1]) { set_fd(io, n, fd_of(io, p[0] - '0')); free(p); return 1; }
+            if (q > o || *q == '<') { say(io->err, "sh: %s: bad file descriptor\n", p); free(p); return -1; }
+            int fd = high_fd(open(p, O_WRONLY | O_CREAT | O_TRUNC, 0666)); /* >&file: out and err both */
+            if (fd < 0) { fail(*io, "sh", p); free(p); return -1; }
+            free(p);
+            if (*nopened < 16) opened[(*nopened)++] = fd;
+            io->out = io->err = fd;
+            return 1;
+        }
         if (dup) {
             t->at++;
             if (!go) return 1;
@@ -1163,10 +1285,30 @@ static void skip_nl(Toks *t) { while (is(t, "\n") || is(t, ";")) t->at++; }
 static void need(Toks *t, const char *s) { if (is(t, s)) t->at++; }
 static int tail_at, within;
 static int command(Toks *t, Io io, int go);
+/* `exec 6>&1`, `exec 5>>log`, `exec </dev/null`: kept here for the rest of the shell. Never dup2 onto 0-9: those are
+   Henge's own (its terminal, logs), and this shell runs inside Henge, so rewiring them took the whole app down. */
+static Io exec_io = {0, 1, 2, {0}};
+static void with_exec(Io *io) {
+    if (io->in == 0) io->in = exec_io.in;
+    if (io->out == 1) io->out = exec_io.out;
+    if (io->err == 2) io->err = exec_io.err;
+    for (int k = 3; k < 10; k++) if (io->x[k] == 0) io->x[k] = exec_io.x[k];
+}
 static int compound(Toks *t, Io io) { within = 1; return command(t, io, 1); }
+/* What a command hands to the commands inside it: its own redirects, and otherwise the unresolved values, so a later exec still reaches them. */
+static Io down_io(Io io, Io io0, Io raw) {
+    if (io.in == io0.in) io.in = raw.in;
+    if (io.out == io0.out) io.out = raw.out;
+    if (io.err == io0.err) io.err = raw.err;
+    for (int k = 3; k < 10; k++) if (io.x[k] == io0.x[k]) io.x[k] = raw.x[k];
+    return io;
+}
+#define DN down_io(io, io0, raw)
 static int command(Toks *t, Io io, int go) {
     int again = within;
     within = 0;
+    Io raw = io;
+    with_exec(&io);
     Io io0 = io;
     int opened[16], nopened = 0, rc = 0;
 /* Where a compound command reads and writes comes after it: found by going through it once, run the second time. */
@@ -1180,7 +1322,7 @@ static int command(Toks *t, Io io, int go) {
             while ((r = redirect(t, &io, 1, opened, &nopened)) > 0) {}
             int after = t->at;
             t->at = start;
-            rc = r < 0 ? 1 : compound(t, io);
+            rc = r < 0 ? 1 : compound(t, DN);
             t->at = after;
             for (int i = 0; i < nopened; i++) close(opened[i]);
             return rc;
@@ -1192,19 +1334,19 @@ static int command(Toks *t, Io io, int go) {
         t->at++;
         int was = e_flag, done = 0;
         e_flag = 0;
-        int c = list(t, io, go, a);
+        int c = list(t, DN, go, a);
         e_flag = was;
         need(t, "then");
-        if (go && c == 0) { rc = list(t, io, 1, b); done = 1; } else list(t, io, 0, b);
+        if (go && c == 0) { rc = list(t, DN, 1, b); done = 1; } else list(t, DN, 0, b);
         while (is(t, "elif")) {
             t->at++;
             e_flag = 0;
-            c = list(t, io, go && !done, a);
+            c = list(t, DN, go && !done, a);
             e_flag = was;
             need(t, "then");
-            if (go && !done && c == 0) { rc = list(t, io, 1, b); done = 1; } else list(t, io, 0, b);
+            if (go && !done && c == 0) { rc = list(t, DN, 1, b); done = 1; } else list(t, DN, 0, b);
         }
-        if (is(t, "else")) { t->at++; if (go && !done) rc = list(t, io, 1, b); else list(t, io, 0, b); }
+        if (is(t, "else")) { t->at++; if (go && !done) rc = list(t, DN, 1, b); else list(t, DN, 0, b); }
         need(t, "fi");
         TAIL
         return rc;
@@ -1215,28 +1357,30 @@ static int command(Toks *t, Io io, int go) {
         t->at++;
         Words w = {0};
         const char *name = "";
-        int cond = t->at;
+        int cond = t->at, owned = 0;
         if (isfor) {
             name = t->at < t->n ? t->t[t->at++].s : "";
-            if (is(t, "in")) { t->at++; while (t->at < t->n && !t->t[t->at].op) { if (go) expand(t->t[t->at].s, &w, 1); t->at++; } }
+            if (is(t, "in")) { t->at++; owned = 1; while (t->at < t->n && !t->t[t->at].op) { if (go) expand(t->t[t->at].s, &w, 1); t->at++; } }
             else for (int i = 1; i < npos; i++) add_word(&w, pos[i]);
             skip_nl(t);
         }
         for (int i = 0;; i++) {
             int more = go;
             if (isfor) { more = go && i < w.n; if (more) setenv(name, w.v[i], 1); }
-            else { t->at = cond; int was = e_flag; e_flag = 0; int c = list(t, io, go, d); e_flag = was; more = go && (until ? c != 0 : c == 0); }
+            else { t->at = cond; int was = e_flag; e_flag = 0; int c = list(t, DN, go, d); e_flag = was; more = go && (until ? c != 0 : c == 0); }
             int body = t->at;
             need(t, "do");
-            int x = list(t, io, more, e);
+            int x = list(t, DN, more, e);
             if (more) rc = x;
             need(t, "done");
             int after = t->at;
-            if (loop_go == 1) { loop_go = 0; more = 0; list((t->at = body, need(t, "do"), t), io, 0, e); need(t, "done"); after = t->at; }
-            else if (loop_go == 2) { loop_go = 0; list((t->at = body, need(t, "do"), t), io, 0, e); need(t, "done"); after = t->at; }
+            if (go && loop_go == 1) { loop_go = 0; more = 0; list((t->at = body, need(t, "do"), t), DN, 0, e); need(t, "done"); after = t->at; }
+            else if (go && loop_go == 2) { loop_go = 0; list((t->at = body, need(t, "do"), t), DN, 0, e); need(t, "done"); after = t->at; }
             if (!more || quitting || loop_go == 3) { t->at = after; break; }
             if (isfor) t->at = body;
         }
+        if (owned) for (int i = 0; i < w.n; i++) free(w.v[i]);
+        free(w.v);
         TAIL
         return rc;
     }
@@ -1258,7 +1402,7 @@ static int command(Toks *t, Io io, int go) {
                 t->at++;
             }
             need(t, ")");
-            if (hit && !done) { done = 1; rc = list(t, io, 1, e); } else list(t, io, 0, e);
+            if (hit && !done) { done = 1; rc = list(t, DN, 1, e); } else list(t, DN, 0, e);
         }
         need(t, "esac");
         free(v);
@@ -1277,7 +1421,7 @@ static int command(Toks *t, Io io, int go) {
         for (int i = 0; own[i] && go; i++) if (!strcmp(own[i], name) && tool_path(name, where, sizeof where) == 2) { command(t, io, 0); return 0; }
         if (go) {
             Fn *f = calloc(1, sizeof *f);
-            f->name = strdup(name), f->t = malloc(sizeof *t), *f->t = *t, f->at = t->at, f->next = fns, fns = f;
+            f->name = strdup(name), f->t = malloc(sizeof *t), *f->t = *t, f->at = t->at, f->next = fns, fns = f, fn_made++;
         }
         command(t, io, 0);
         return 0;
@@ -1302,7 +1446,7 @@ static int command(Toks *t, Io io, int go) {
         t->at++;
         /* Where it writes comes after it. */
         int start = t->at;
-        list(t, io, 0, sub ? b : a);
+        list(t, DN, 0, sub ? b : a);
         need(t, sub ? ")" : "}");
         while ((r = redirect(t, &io, go, opened, &nopened)) > 0) {}
         int after = t->at;
@@ -1310,10 +1454,12 @@ static int command(Toks *t, Io io, int go) {
             char p[PATH_MAX], *pwd = sub && getenv("PWD") ? strdup(getenv("PWD")) : NULL;
             getcwd(p, sizeof p);
             t->at = start;
-            int keep[10];
-            for (int k = 0; k < 10; k++) keep[k] = sub ? fcntl(k, F_DUPFD_CLOEXEC, 10) : -1;
-            rc = list(t, io, 1, sub ? b : a);
-            if (sub) for (int k = 0; k < 10; k++) { if (keep[k] >= 0) { dup2(keep[k], k); close(keep[k]); } else if (k > 2) close(k); }
+            Io keep = exec_io;
+            int keepn = nopened;
+            nopened = 0; /* files a subshell's exec opens are closed with it */
+            rc = list(t, DN, 1, sub ? b : a);
+            if (sub) exec_io = keep;
+            nopened = keepn;
             if (sub) { chdir(p); if (pwd) { setenv("PWD", pwd, 1); free(pwd); } if (qerr) rc = 1; qerr = 0; quitting = 0; }
         }
         t->at = after;
@@ -1340,20 +1486,21 @@ static int command(Toks *t, Io io, int go) {
         else expand(s, &w, 1);
     }
     cur_err = err_was;
+    char **wbase = w.v; /* w.v and set grow below by moving words: free from here */
+    int wall = w.n, sown = set.n;
     if (go && qerr) { go = 0; rc = 1; } /* ${var?} failed: the command does not run */
     if (go) {
         int direct = 0;
         while (w.n > 1 && (!strcmp(w.v[0], "builtin") || (!strcmp(w.v[0], "command") && strcmp(w.v[1], "-v") && strcmp(w.v[1], "-V")))) { direct = 1; w.v++, w.n--; if (w.n > 1 && !strcmp(w.v[0], "-p")) w.v++, w.n--; }
         if (w.n == 1 && !strcmp(w.v[0], "exec")) { /* exec with only redirects: they stay for the rest of the shell */
             w.n = 0;
-            for (int k = 3; k < 10; k++) {
-                if (io.x[k] > 0 && io.x[k] - 1 != k) dup2(io.x[k] - 1, k);
-                else if (io.x[k] < 0) close(k);
-            }
-            if (io0.in == 0 && io.in != 0) dup2(io.in, 0);
-            if (io0.out == 1 && io.out != 1) dup2(io.out, 1);
-            if (io0.err == 2 && io.err != 2) dup2(io.err, 2);
+            for (int k = 3; k < 10; k++) if (io.x[k] != io0.x[k]) exec_io.x[k] = io.x[k];
+            if (io.in != io0.in) exec_io.in = io.in;
+            if (io.out != io0.out) exec_io.out = io.out;
+            if (io.err != io0.err) exec_io.err = io.err;
+            nopened = 0; /* they stay open for later commands */
         }
+        if (w.n > 1 && !strcmp(w.v[0], "exec")) quitting = 1; /* exec CMD: the shell ends with CMD's status */
         if (w.n && (!strcmp(w.v[0], "env") || !strcmp(w.v[0], "exec") || !strcmp(w.v[0], "command") || !strcmp(w.v[0], "nohup") || !strcmp(w.v[0], "time")) && w.n > 1 && strcmp(w.v[1], "-v")) {
             w.v++, w.n--;
             while (w.n && is_assign(w.v[0])) add_word(&set, *w.v++), w.n--;
@@ -1375,7 +1522,7 @@ static int command(Toks *t, Io io, int go) {
                 pos = w.v, npos = w.n;
                 Toks body = *f->t;
                 body.at = f->at;
-                rc = command(&body, io, 1);
+                rc = command(&body, DN, 1);
                 if (loop_go == 3) loop_go = 0;
                 pos = pv, npos = pn;
             }
@@ -1383,8 +1530,12 @@ static int command(Toks *t, Io io, int go) {
             else if (!builtin(w.n, w.v, io, &rc)) rc = spawn(w.n, w.v, io);
             for (int i = 0; i < set.n && i < 64; i++) { if (old[i]) setenv(set.v[i], old[i], 1); else unsetenv(set.v[i]); }
         }
+        for (int i = 0; i < set.n && i < 64; i++) free(old[i]);
     }
     for (int i = 0; i < nopened; i++) close(opened[i]);
+    for (int i = 0; i < wall; i++) free(wbase[i]);
+    for (int i = 0; i < sown; i++) free(set.v[i]);
+    free(wbase), free(set.v);
     return rc;
 }
 static int pipeline(Toks *t, Io io, int go) {
@@ -1440,8 +1591,15 @@ static int list(Toks *t, Io io, int go, const char *const *ends) {
     }
 }
 static int run_text(const char *text, Io io) {
+    static int depth; /* eval, . and $( ) inside each other: stop a script that keeps reloading itself */
+    if (depth >= 100) { say(2, "sh: eval/source nested 100 deep, stopping\n"); quitting = 1; return last = 1; }
+    depth++;
     Toks t = lex(text);
-    return list(&t, io, 1, NULL);
+    int made = fn_made;
+    int rc = list(&t, io, 1, NULL);
+    if (made == fn_made) { for (int i = 0; i < t.n; i++) free(t.t[i].s); free(t.t); } /* a function defined here keeps them */
+    depth--;
+    return rc;
 }
 
 int main(int argc, char **argv) {

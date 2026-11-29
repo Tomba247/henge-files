@@ -92,7 +92,8 @@ static int tool_pipe(int p[2]) {
 }
 static int tool_fclose(FILE *f) {
     TlToolRun *r = tool_run_of(__builtin_return_address(0));
-    if (f == stdout || f == stderr) return 0;
+    if (f == stdin || f == stdout || f == stderr) return 0; /* the app's own 0-2: closing them let open() hand a tool's file number 0-2 */
+    if (f == g_tool_in) return 0; /* every tool's shared stdin: once closed, fopen reused its FILE and tool_fileno called the new file 0 (m4 "read error") */
     int fd = fileno(f);
     if (fd >= 0 && fd < 1024) r->fds[fd] = 0;
     return fclose(f);
@@ -1904,6 +1905,12 @@ static TlToolRun *tool_run_new(TlImage *tool) {
     if (!r) return NULL;
     r->exe = tool, r->ns = ns;
     r->std[0] = r->std[1] = r->std[2] = -1;
+    /* Keep the app's 0-2 open: a free one is what open() gives next, and tool_fd reads 0-2 as the tool's own. */
+    for (int i = 0; i < 3; i++)
+        if (fcntl(i, F_GETFD) < 0 && errno == EBADF) {
+            int n = open("/dev/null", O_RDWR);
+            if (n >= 0 && n != i) dup2(n, i), close(n);
+        }
     pthread_mutex_lock(&g_tool_lock);
     int ok = g_is_tool[ns] == 1 && !g_tool_runs[ns];
     if (ok) g_tool_runs[ns] = r;
@@ -2024,7 +2031,14 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
             static time_t said;
             if (time(NULL) - said > 60) { said = time(NULL); tl_log("one copy of %s at a time: %zu MB of the region free", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (g_host->size - g_host->used) >> 20); }
         }
-        if (!c && have < most && room) {
+        /* Past the most, after the short wait, when every copy is busy: those may all be this run's own parents
+           (make -> sh -> (subshell) sh -> make -> sh ...), each waiting on this child, so none comes free. The
+           compilers and ld keep their cap (memory); for the rest another copy is loaded if it fits, up to 16. */
+        const char *nb = strrchr(path, '/');
+        const int nest = waited >= 10 && have >= most && have < 16 && strncmp(nb ? nb + 1 : path, "clang", 5) &&
+                         strcmp(nb ? nb + 1 : path, "ld") && strncmp(nb ? nb + 1 : path, "swift", 5);
+        if (nest && !c && room && waited == 10) tl_log("all %d copies of %s busy (nested): loading one more", have, nb ? nb + 1 : path);
+        if (!c && (have < most || nest) && room) {
             c = calloc(1, sizeof *c);
             c->path = strdup(path);
             c->busy = 2;

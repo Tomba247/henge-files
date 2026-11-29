@@ -284,7 +284,7 @@ struct InstallView: View {
                 if case .installing = installer.phase {
                     BootDisplay(display: display, role: .device)
                         .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .clipShape(Rectangle())
                 }
                 LogTail()
             }
