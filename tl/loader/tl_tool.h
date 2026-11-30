@@ -955,12 +955,11 @@ static int tool_find(const char *name, const char *cwd, char *out, size_t len) {
     char names[PATH_MAX];
     for (size_t i = 0; i < sizeof in_shell / sizeof *in_shell; i++)
         if (!strcmp(base, in_shell[i])) { base = "sh"; break; }
+    /* Folder by folder, each with the devtools.py names it has (grep, sed, make: the shell starts it for such a name),
+       as the shell looks: the toolchain's names come before a Toolkit command of the same name. */
     for (char *const *d = g_host->tool_folders; d && *d; d++) {
         snprintf(out, len, "%s/%s", *d, base);
         if (file_exists(out)) return 1;
-    }
-    /* Those devtools.py answers (grep, sed, make): the shell starts it for such a name. */
-    for (char *const *d = g_host->tool_folders; d && *d; d++) {
         snprintf(names, sizeof names, "%s/devtools.names", *d);
         FILE *f = fopen(names, "r");
         char line[64];
@@ -1006,6 +1005,45 @@ static int tool_spawn_for(TlToolRun *r, pid_t *pid, const char *path, void *cons
         for (int i = 0; i < 3; i++) if (c->std[i] >= 0) close(c->std[i]);
         tl_log("a tool asked for %s, which is not among the tools here", path);
         return ENOENT;
+    }
+    /* A script (a Toolkit command written in Python or sh): its #! line names the program that runs it. */
+    {
+        char line[256] = "";
+        int sfd = open(found, O_RDONLY | O_CLOEXEC);
+        ssize_t k = sfd >= 0 ? read(sfd, line, sizeof line - 1) : 0;
+        if (sfd >= 0) close(sfd);
+        if (k > 2 && line[0] == '#' && line[1] == '!') {
+            line[k] = 0;
+            line[strcspn(line, "\r\n")] = 0;
+            char *w[8] = {0};
+            int nw = 0;
+            char *save = NULL;
+            for (char *t = strtok_r(line + 2, " \t", &save); t && nw < 8; t = strtok_r(NULL, " \t", &save)) w[nw++] = t;
+            /* #!/bin/sh -e, #!/usr/bin/env python3 -u, #!/usr/bin/env -S python3 -u: the program, then its own words. */
+            int pi = 0;
+            if (nw && !strcmp(strrchr(w[0], '/') ? strrchr(w[0], '/') + 1 : w[0], "env")) {
+                pi = 1;
+                if (pi < nw && !strcmp(w[pi], "-S")) pi++;
+            }
+            const char *prog = pi < nw ? w[pi] : NULL;
+            char by[PATH_MAX];
+            if (prog && tool_find(strrchr(prog, '/') ? strrchr(prog, '/') + 1 : prog, NULL, by, sizeof by)) {
+                const int extra = nw - pi - 1;
+                const char **v = calloc((size_t)c->argc + (size_t)extra + 2, sizeof *v);
+                int n = 0;
+                v[n++] = strrchr(prog, '/') ? strrchr(prog, '/') + 1 : prog;
+                for (int i = pi + 1; i < nw; i++) v[n++] = w[i];
+                v[n++] = found;
+                for (int i = 1; i < c->argc; i++) v[n++] = c->argv[i];
+                char **was = c->argv;
+                const int wasc = c->argc;
+                c->argv = copy_strings((char *const *)v, &c->argc);
+                free(v);
+                for (int i = 0; i < wasc; i++) free(was[i]);
+                free(was);
+                snprintf(found, sizeof found, "%s", by);
+            }
+        }
     }
     for (int fd = 3; fd < 1024 && c->nheld < 32; fd++) {
         if (r->fds[fd] != 2 || fcntl(fd, F_GETFD) & FD_CLOEXEC) continue;
@@ -1642,14 +1680,16 @@ static int tool_same_file(const TlToolCopy *c, const struct stat *st) {
 static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errlen) {
     struct stat st;
     if (stat(path, &st)) { set_err(err, errlen, "cannot find %s", path); return NULL; }
-    int tries = 0, slot = !strstr(path, "/toolchain/") && !strstr(path, ".xctoolchain/") && !strstr(path, "/Toolchain/");
+    int tries = 0, waited = 0, slot = !strstr(path, "/toolchain/") && !strstr(path, ".xctoolchain/") && !strstr(path, "/Toolchain/");
     pthread_mutex_lock(&g_tool_lock);
     for (;;) {
         int have = 0, built = 0;
         TlToolCopy *old = NULL, *other = NULL;
         for (TlToolCopy *c = g_tool_copies; c; c = c->next) {
             if (c->slot && c->path[0] && !c->busy && c->im && g_is_tool[c->im->ns] == 1 && strcmp(c->path, path)) built++, other = c;
-            if (strcmp(c->path, path) || (c->im && g_is_tool[c->im->ns] == 2)) continue;
+            /* The same file by another name (the toolchain's own folder, or /henge/toolchain) is the same tool. */
+            const int same = !strcmp(c->path, path) || (c->im && c->ino == st.st_ino && c->dev == st.st_dev);
+            if (!same || (c->im && g_is_tool[c->im->ns] == 2)) continue;
             have++;
             if (c->busy) continue;
             if (tool_same_file(c, &st)) {
@@ -1666,7 +1706,20 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
             c->path = strdup(path);
             old = c;
         }
-        if (!c && have < most) {
+        /* Another copy of a tool that already has one only while enough of the region stays free for the largest
+           tool (the Swift compiler): the region is never given back, and four idle copies of clang (480 MB) once
+           left no room for it. Without the room this waits for a copy to come free. */
+        /* The reserve follows the region: 512 MB of a 1.5 GB one, a quarter of a smaller one (a 496 MB region could
+           never keep 512 MB). A copy is only waited for a short while: the busy one may be the caller's own parent,
+           waiting on this very child (sh running sh, make running make), so after that it is loaded if it fits. */
+        const size_t reserve = g_host->size >= ((size_t)1400 << 20) ? (size_t)512 << 20 : g_host->size / 4;
+        const size_t left = g_host->size - g_host->used;
+        const int room = have == 0 || left >= (size_t)st.st_size + reserve || (waited >= 10 && left >= (size_t)st.st_size + ((size_t)16 << 20));
+        if (!c && have < most && !room && have > 0) {
+            static time_t said;
+            if (time(NULL) - said > 60) { said = time(NULL); tl_log("one copy of %s at a time: %zu MB of the region free", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, (g_host->size - g_host->used) >> 20); }
+        }
+        if (!c && have < most && room) {
             c = calloc(1, sizeof *c);
             c->path = strdup(path);
             c->busy = 2;
@@ -1684,7 +1737,7 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
             if (im) {
                 c->im = im, c->dev = st.st_dev, c->ino = st.st_ino, c->mtime = st.st_mtime, c->size = st.st_size;
                 pthread_mutex_unlock(&g_tool_lock);
-                tl_log("tool %s loaded, %zu MB of the region in use", base ? base + 1 : path, g_host->used >> 20);
+                tl_log("tool %s loaded, %zu MB of the region in use (%s)", base ? base + 1 : path, g_host->used >> 20, path);
                 return c;
             }
             c->path[0] = 0; /* not usable */
@@ -1696,6 +1749,7 @@ static TlToolCopy *tool_take(const char *path, int most, char *err, size_t errle
         }
         const struct timespec step = {0, 200000000};
         pthread_cond_timedwait_relative_np(&g_tool_cond, &g_tool_lock, &step);
+        waited++;
     }
 }
 static void tool_give(TlToolCopy *c) {
